@@ -499,6 +499,57 @@ const updateEvalLoadingText = (panel, msg) => {
  */
 const fmtTokens = (n) => n >= 1000 ? `${(n / 1000).toFixed(1)}K` : String(n);
 
+// ─── Drag-and-drop state ──────────────────────────────────────────────────────
+
+/** The .eval-entry element currently being dragged, or null. */
+let draggedEntry = null;
+
+/**
+ * Re-syncs the "▸ N tabs" toggle button text in the given tabs container
+ * after an entry has been moved in or out.
+ * @param {HTMLElement} container — .eval-cluster-tabs-container
+ */
+const syncTabCountBtn = (container) => {
+  const section = container.closest('.eval-cluster-section');
+  if (!section) return;
+  const btn = section.querySelector('.btn-tabs-toggle');
+  if (!btn) return;
+  const count = container.querySelectorAll('.eval-entry').length;
+  const collapsed = container.classList.contains('hidden');
+  btn.textContent = `${collapsed ? '▸' : '▾'} ${count} tab${count !== 1 ? 's' : ''}`;
+};
+
+/**
+ * Wires drag-over / dragleave / drop onto a tabs container so it acts as a
+ * drop zone for .eval-entry elements from other clusters.
+ * @param {HTMLElement} container — .eval-cluster-tabs-container
+ */
+const makeDropZone = (container) => {
+  container.addEventListener('dragover', (e) => {
+    if (!draggedEntry || container.contains(draggedEntry)) return;
+    e.preventDefault();
+    e.dataTransfer.dropEffect = 'move';
+    container.classList.add('drag-over');
+  });
+
+  container.addEventListener('dragleave', (e) => {
+    if (!container.contains(e.relatedTarget)) {
+      container.classList.remove('drag-over');
+    }
+  });
+
+  container.addEventListener('drop', (e) => {
+    e.preventDefault();
+    container.classList.remove('drag-over');
+    if (!draggedEntry || container.contains(draggedEntry)) return;
+
+    const sourceContainer = draggedEntry.closest('.eval-cluster-tabs-container');
+    container.appendChild(draggedEntry);
+    syncTabCountBtn(container);
+    if (sourceContainer) syncTabCountBtn(sourceContainer);
+  });
+};
+
 /**
  * Builds a compact token usage line for display.
  * e.g. "Haiku 1.2K↓ 380↑  ·  Sonnet 440↓ 120↑  ·  892 cached"
@@ -536,6 +587,23 @@ const renderEvalEntry = (tab, suggestion, idleMs = 0, isDuplicate = false) => {
   const domain = tab.url ? new URL(tab.url).hostname : '';
   const row = el('div', `eval-entry ${idleHeatmapClass(idleMs)}`);
   row.dataset.tabId = suggestion.tabId;
+  row.draggable = true;
+  row.addEventListener('dragstart', (e) => {
+    draggedEntry = row;
+    e.dataTransfer.setData('text/plain', String(suggestion.tabId));
+    e.dataTransfer.effectAllowed = 'move';
+    requestAnimationFrame(() => {
+      row.classList.add('dragging');
+      $('eval-panel')?.setAttribute('data-dragging', '1');
+    });
+  });
+  row.addEventListener('dragend', () => {
+    row.classList.remove('dragging');
+    draggedEntry = null;
+    $('eval-panel')?.removeAttribute('data-dragging');
+    document.querySelectorAll('.eval-cluster-tabs-container.drag-over')
+      .forEach((c) => c.classList.remove('drag-over'));
+  });
 
   const favicon = el('img', 'eval-favicon');
   favicon.src = letterAvatar(domain);
@@ -674,7 +742,7 @@ const renderSnoozeBar = (tabUrls, label, description, section) => {
  * @param {string} color
  * @returns {HTMLElement}
  */
-const renderEvalClusterSection = (cluster, tabMap, recordMap, domainCounts, allTabIds, color) => {
+const renderEvalClusterSection = (cluster, tabMap, recordMap, domainCounts, allTabIds, color, collapsed = false) => {
   const section = el('div', 'eval-cluster-section');
   const now = Date.now();
 
@@ -700,6 +768,15 @@ const renderEvalClusterSection = (cluster, tabMap, recordMap, domainCounts, allT
     staleBadge.textContent = `Idle ${Math.floor(clusterIdleMs / 3600000)}h`;
     nameRow.appendChild(staleBadge);
   }
+
+  const tabCount = cluster.tabs.filter((s) => tabMap[s.tabId]).length;
+  const toggleBtn = el('button', 'btn-tabs-toggle');
+  const updateToggleLabel = (isCollapsed) => {
+    toggleBtn.textContent = isCollapsed ? `▸ ${tabCount} tab${tabCount !== 1 ? 's' : ''}` : `▾ ${tabCount} tab${tabCount !== 1 ? 's' : ''}`;
+  };
+  updateToggleLabel(collapsed);
+  nameRow.appendChild(toggleBtn);
+
   const desc = el('div', 'eval-cluster-desc');
   desc.textContent = cluster.description;
   info.appendChild(nameRow);
@@ -750,14 +827,63 @@ const renderEvalClusterSection = (cluster, tabMap, recordMap, domainCounts, allT
 
   const saveBtn = el('button', `btn btn-sm ${isStale ? 'btn-primary' : 'btn-secondary'}`);
   saveBtn.textContent = isStale ? 'Suspend task' : 'Save for later';
+
+  // ── Tab entries container (collapsible + drop zone for expanded state) ──
+  const tabsContainer = el('div', 'eval-cluster-tabs-container');
+  if (collapsed) {
+    tabsContainer.classList.add('hidden');
+    section.classList.add('is-collapsed');
+  }
+  makeDropZone(tabsContainer);
+
+  const toggleCollapse = () => {
+    const isNowCollapsed = tabsContainer.classList.toggle('hidden');
+    section.classList.toggle('is-collapsed', isNowCollapsed);
+    updateToggleLabel(isNowCollapsed);
+  };
+
+  toggleBtn.addEventListener('click', toggleCollapse);
+  info.addEventListener('click', toggleCollapse);
+  info.style.cursor = 'pointer';
+
+  // ── Collapsed-state drop zone: the whole section tile acts as a target ──
+  section.addEventListener('dragover', (e) => {
+    if (!draggedEntry || !section.classList.contains('is-collapsed')) return;
+    if (tabsContainer.contains(draggedEntry)) return;
+    e.preventDefault();
+    e.stopPropagation();
+    e.dataTransfer.dropEffect = 'move';
+    section.classList.add('drop-target');
+  });
+  section.addEventListener('dragleave', (e) => {
+    if (!section.contains(e.relatedTarget)) section.classList.remove('drop-target');
+  });
+  section.addEventListener('drop', (e) => {
+    section.classList.remove('drop-target');
+    if (!draggedEntry || !section.classList.contains('is-collapsed')) return;
+    if (tabsContainer.contains(draggedEntry)) return;
+    e.preventDefault();
+    e.stopPropagation();
+    const sourceContainer = draggedEntry.closest('.eval-cluster-tabs-container');
+    tabsContainer.appendChild(draggedEntry);
+    syncTabCountBtn(tabsContainer);
+    if (sourceContainer) syncTabCountBtn(sourceContainer);
+  });
+
   const showSnoozeBar = () => {
-    if (section.querySelector('.eval-snooze-bar')) return;
+    if (tabsContainer.querySelector('.eval-snooze-bar')) return;
     const tabUrls = cluster.tabs.map((s) => tabMap[s.tabId]?.url).filter(Boolean);
-    const firstEntry = section.querySelector('.eval-entry');
-    section.insertBefore(
+    const firstEntry = tabsContainer.querySelector('.eval-entry');
+    tabsContainer.insertBefore(
       renderSnoozeBar(tabUrls, cluster.label, cluster.description, section),
       firstEntry
     );
+    // Ensure the container is visible when snooze bar is shown
+    if (tabsContainer.classList.contains('hidden')) {
+      tabsContainer.classList.remove('hidden');
+      section.classList.remove('is-collapsed');
+      updateToggleLabel(false);
+    }
   };
   saveBtn.addEventListener('click', showSnoozeBar);
 
@@ -771,14 +897,15 @@ const renderEvalClusterSection = (cluster, tabMap, recordMap, domainCounts, allT
   heading.appendChild(clusterActions);
   section.appendChild(heading);
 
-  // ── Tab entries ──
   cluster.tabs.forEach((s) => {
     const tab = tabMap[s.tabId];
     if (!tab) return;
     const idleMs = now - (recordMap[s.tabId]?.lastActiveAt ?? now);
     const isDuplicate = (domainCounts[domainOf(tab.url ?? '')] ?? 0) > 1;
-    section.appendChild(renderEvalEntry(tab, s, idleMs, isDuplicate));
+    tabsContainer.appendChild(renderEvalEntry(tab, s, idleMs, isDuplicate));
   });
+
+  section.appendChild(tabsContainer);
 
   // Auto-reveal snooze bar for stale tasks after entries are in the DOM
   if (isStale) showSnoozeBar();
@@ -822,12 +949,33 @@ const renderUnanalysedSection = (newTabs, tabRecords) => {
   heading.appendChild(clusterActions);
   section.appendChild(heading);
 
+  const tabsContainer = el('div', 'eval-cluster-tabs-container');
+  makeDropZone(tabsContainer);
+
   newTabs.forEach((tab) => {
     const domain = domainOf(tab.url ?? '');
     const record = tabRecords[String(tab.id)];
     const idleMs = record?.lastActiveAt ? now - record.lastActiveAt : 0;
 
     const row = el('div', `eval-entry eval-entry-unanalysed ${idleHeatmapClass(idleMs)}`);
+    row.dataset.tabId = String(tab.id);
+    row.draggable = true;
+    row.addEventListener('dragstart', (e) => {
+      draggedEntry = row;
+      e.dataTransfer.setData('text/plain', String(tab.id));
+      e.dataTransfer.effectAllowed = 'move';
+      requestAnimationFrame(() => {
+        row.classList.add('dragging');
+        $('eval-panel')?.setAttribute('data-dragging', '1');
+      });
+    });
+    row.addEventListener('dragend', () => {
+      row.classList.remove('dragging');
+      draggedEntry = null;
+      $('eval-panel')?.removeAttribute('data-dragging');
+      document.querySelectorAll('.eval-cluster-tabs-container.drag-over')
+        .forEach((c) => c.classList.remove('drag-over'));
+    });
 
     const favicon = el('img', 'eval-favicon');
     favicon.src = letterAvatar(domain);
@@ -851,9 +999,10 @@ const renderUnanalysedSection = (newTabs, tabRecords) => {
 
     row.appendChild(favicon);
     row.appendChild(body);
-    section.appendChild(row);
+    tabsContainer.appendChild(row);
   });
 
+  section.appendChild(tabsContainer);
   return section;
 };
 
@@ -866,7 +1015,7 @@ const renderUnanalysedSection = (newTabs, tabRecords) => {
  * @param {chrome.tabs.Tab[]} [newTabs] — tabs not yet analysed, shown at the bottom
  * @param {{ haiku: import('./lib/evaluator.js').TokenUsage, sonnet: import('./lib/evaluator.js').TokenUsage }|null} [usage]
  */
-const renderEvalPanel = (result, chromeTabs, tabRecords, panel, newTabs = [], usage = null) => {
+const renderEvalPanel = (result, chromeTabs, tabRecords, panel, newTabs = [], usage = null, collapsed = false) => {
   const { clusters, unclustered } = result;
   const tabMap = Object.fromEntries(chromeTabs.map((t) => [String(t.id), t]));
 
@@ -948,14 +1097,14 @@ const renderEvalPanel = (result, chromeTabs, tabRecords, panel, newTabs = [], us
   // ── Cluster sections ──
   clusters.forEach((cluster, i) => {
     const color = CLUSTER_COLORS[i % CLUSTER_COLORS.length];
-    panel.appendChild(renderEvalClusterSection(cluster, tabMap, tabRecords, domainCounts, allTabIds, color));
+    panel.appendChild(renderEvalClusterSection(cluster, tabMap, tabRecords, domainCounts, allTabIds, color, collapsed));
   });
 
   // ── Unclustered ──
   if (unclustered.length > 0) {
     panel.appendChild(renderEvalClusterSection(
       { label: 'Other tabs', description: 'Tabs that didn\'t fit a clear task.', tabs: unclustered },
-      tabMap, tabRecords, domainCounts, allTabIds, '#4a5280'
+      tabMap, tabRecords, domainCounts, allTabIds, '#4a5280', collapsed
     ));
   }
 
@@ -996,7 +1145,7 @@ const handleEvaluate = async (apiKey) => {
     // ── Hash-based skip ───────────────────────────────────────────────────────
     const tabsHash = computeTabsHash(chromeTabs);
     if (cachedState?.tabsHash === tabsHash && cachedState.result) {
-      renderEvalPanel(cachedState.result, chromeTabs, tabRecords, panel, []);
+      renderEvalPanel(cachedState.result, chromeTabs, tabRecords, panel, [], null, true);
       return;
     }
 
@@ -1277,7 +1426,7 @@ const init = async () => {
       reconciled.newTabs.length > 0;
 
     if (hasContent) {
-      renderEvalPanel(reconciled.result, chromeTabs, tabRecords, $('eval-panel'), reconciled.newTabs);
+      renderEvalPanel(reconciled.result, chromeTabs, tabRecords, $('eval-panel'), reconciled.newTabs, null, true);
       // Persist reconciled state (removes closed tabs, preserves tabsHash)
       await setEvalState({
         result: reconciled.result,
