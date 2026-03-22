@@ -1,0 +1,28 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>TabMemory</title>
+  <link rel="stylesheet" href="newtab.css" />
+</head>
+<body>
+  <main class="page" id="app">
+    <header class="header">
+      <div class="header-left">
+        <h1>TabMemory</h1>
+        <p id="subtitle">Restoring your session…</p>
+      </div>
+      <div class="header-actions" id="header-actions">
+        <button class="btn btn-secondary" id="eval-btn">Summarise open tabs</button>
+      </div>
+    </header>
+
+    <div id="eval-panel"></div>
+    <div id="content"></div>
+    <div id="archive-container"></div>
+  </main>
+
+  <script type="module" src="newtab.js"></script>
+</body>
+</html>

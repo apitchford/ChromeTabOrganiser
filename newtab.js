@@ -1,0 +1,1334 @@
+/**
+ * @fileoverview UI logic for the TabMemory welcome-back panel.
+ */
+
+import { CONFIG } from './lib/config.js';
+import {
+  getLastSessionTabs,
+  getClusters,
+  setClusters,
+  getApiKey,
+  setApiKey,
+  getArchive,
+  appendToArchive,
+  setLastSessionTabs,
+  appendToSnoozeQueue,
+  getTabs,
+  getEvalState,
+  setEvalState,
+  getTabSummaryCache,
+  setTabSummaryCache,
+} from './lib/storage.js';
+import { clusterTabs } from './lib/clustering.js';
+import { summariseTab } from './lib/summariser.js';
+import { evaluateOpenTabs } from './lib/evaluator.js';
+import { truncate, timeAgo, generateId, letterAvatar, domainOf, isSkippedUrl, isSensitive } from './lib/utils.js';
+
+const { TAB_PILL_MAX, TAB_PILL_TRUNCATE, SNOOZE_TONIGHT_HOUR, SNOOZE_TOMORROW_HOUR, SNOOZE_WEEKEND_HOUR, ALARM_NAMES } = CONFIG;
+
+const CLUSTER_COLORS = ['#7c6af7', '#43b88c', '#f5a623', '#e5534b', '#4ec9b0', '#c792ea', '#82aaff'];
+
+// ─── Tab change detection ─────────────────────────────────────────────────────
+
+/**
+ * Returns a deterministic string representing the set of open analysable tabs.
+ * Identical output means nothing has changed; skip all API calls.
+ * @param {chrome.tabs.Tab[]} chromeTabs
+ * @returns {string}
+ */
+const computeTabsHash = (chromeTabs) =>
+  chromeTabs
+    .filter((t) => { const u = t.url ?? ''; return u && !isSkippedUrl(u) && !isSensitive(u); })
+    .map((t) => `${t.id}:${t.url ?? ''}`)
+    .sort()
+    .join('|');
+
+// ─── Snooze time calculation ──────────────────────────────────────────────────
+
+/** @returns {number} ms timestamp for tonight at 8pm */
+const snoozeTonight = () => {
+  const d = new Date();
+  d.setSeconds(0, 0);
+  d.setHours(SNOOZE_TONIGHT_HOUR, 0, 0, 0);
+  if (Date.now() >= d.getTime()) d.setDate(d.getDate() + 1);
+  return d.getTime();
+};
+
+/** @returns {number} ms timestamp for tomorrow at 9am */
+const snoozeTomorrow = () => {
+  const d = new Date();
+  d.setDate(d.getDate() + 1);
+  d.setHours(SNOOZE_TOMORROW_HOUR, 0, 0, 0);
+  return d.getTime();
+};
+
+/** @returns {number} ms timestamp for next Saturday at 9am */
+const snoozeWeekend = () => {
+  const d = new Date();
+  const daysUntilSat = (6 - d.getDay() + 7) % 7 || 7;
+  d.setDate(d.getDate() + daysUntilSat);
+  d.setHours(SNOOZE_WEEKEND_HOUR, 0, 0, 0);
+  return d.getTime();
+};
+
+// ─── DOM helpers ──────────────────────────────────────────────────────────────
+
+const el = (tag, cls, html = '') => {
+  const e = document.createElement(tag);
+  if (cls) e.className = cls;
+  if (html) e.innerHTML = html;
+  return e;
+};
+
+const $ = (id) => document.getElementById(id);
+
+// ─── Skeleton UI ──────────────────────────────────────────────────────────────
+
+const renderSkeletons = (count = 3) => {
+  const grid = el('div', 'cluster-grid');
+  for (let i = 0; i < count; i++) {
+    const card = el('div', 'skeleton-card');
+    card.innerHTML = `
+      <div class="skeleton skeleton-title"></div>
+      <div class="skeleton skeleton-desc"></div>
+      <div class="skeleton-pills">
+        <div class="skeleton skeleton-pill" style="width:80px"></div>
+        <div class="skeleton skeleton-pill" style="width:110px"></div>
+        <div class="skeleton skeleton-pill" style="width:70px"></div>
+      </div>
+      <div class="skeleton-actions">
+        <div class="skeleton skeleton-btn" style="width:90px"></div>
+        <div class="skeleton skeleton-btn" style="width:120px"></div>
+      </div>
+    `;
+    grid.appendChild(card);
+  }
+  return grid;
+};
+
+// ─── Empty state ──────────────────────────────────────────────────────────────
+
+const renderEmptyState = () => {
+  const div = el('div', 'empty-state');
+  div.innerHTML = `
+    <div class="empty-icon">✦</div>
+    <div class="empty-title">You're all caught up</div>
+    <p class="empty-desc">No tabs from your previous session to restore.</p>
+  `;
+  return div;
+};
+
+// ─── API key setup ────────────────────────────────────────────────────────────
+
+const renderSetup = (onSave) => {
+  const panel = el('div', 'setup-panel');
+  panel.innerHTML = `
+    <h2>Welcome to TabMemory</h2>
+    <p>Enter your Claude API key to enable AI-powered tab clustering and summaries.
+       Your key is stored locally and never leaves your browser.</p>
+    <div class="input-row">
+      <input class="input-field" id="api-key-input" type="password" placeholder="sk-ant-…" autocomplete="off" />
+      <button class="btn btn-primary" id="api-key-save">Save</button>
+    </div>
+    <p style="font-size:11px;color:var(--color-text-muted)">
+      Get a key at console.anthropic.com → API Keys
+    </p>
+  `;
+  panel.querySelector('#api-key-save').addEventListener('click', async () => {
+    const key = panel.querySelector('#api-key-input').value.trim();
+    if (!key) return;
+    await setApiKey(key);
+    onSave(key);
+  });
+  return panel;
+};
+
+// ─── Cluster card ─────────────────────────────────────────────────────────────
+
+/**
+ * @param {import('./lib/clustering.js').Cluster} cluster
+ * @param {import('./lib/tabTracker.js').TabRecord[]} sessionTabs
+ * @param {number} colorIndex
+ * @param {Object} callbacks
+ */
+const renderClusterCard = (cluster, sessionTabs, colorIndex, callbacks) => {
+  const color = CLUSTER_COLORS[colorIndex % CLUSTER_COLORS.length];
+  const tabsInCluster = sessionTabs.filter((t) => cluster.tabIds.includes(t.id));
+  const lastActive = tabsInCluster.reduce((max, t) => Math.max(max, t.lastActiveAt ?? 0), 0);
+
+  const card = el('div', 'cluster-card');
+  card.dataset.clusterId = cluster.id;
+
+  // Header
+  const header = el('div', 'cluster-header');
+  const dot = el('div', 'cluster-dot');
+  dot.style.background = color;
+  const titleWrap = el('div', '');
+  titleWrap.innerHTML = `
+    <div class="cluster-title">${truncate(cluster.label, 48)}</div>
+    <div class="cluster-meta">
+      <span class="cluster-meta-text">${tabsInCluster.length} tab${tabsInCluster.length !== 1 ? 's' : ''}</span>
+      ${lastActive ? `<span class="cluster-meta-text">· ${timeAgo(lastActive)}</span>` : ''}
+      ${cluster.timeSensitive ? `<span class="cluster-meta-text">· ⚡ Time-sensitive</span>` : ''}
+    </div>
+  `;
+  header.appendChild(dot);
+  header.appendChild(titleWrap);
+  card.appendChild(header);
+
+  // Description
+  const desc = el('p', 'cluster-description');
+  desc.textContent = cluster.description;
+  card.appendChild(desc);
+
+  // Tab pills
+  const pills = el('div', 'tab-pills');
+  const visible = tabsInCluster.slice(0, TAB_PILL_MAX);
+  const overflow = tabsInCluster.length - TAB_PILL_MAX;
+  visible.forEach((t) => {
+    const pill = el('span', 'tab-pill');
+    pill.textContent = truncate(t.title || t.domain, TAB_PILL_TRUNCATE);
+    pill.title = t.title;
+    pills.appendChild(pill);
+  });
+  if (overflow > 0) {
+    const more = el('span', 'tab-pill tab-pill-more');
+    more.textContent = `+${overflow} more`;
+    pills.appendChild(more);
+  }
+  card.appendChild(pills);
+
+  // Actions
+  const actions = el('div', 'cluster-actions');
+
+  const reopenBtn = el('button', 'btn btn-primary btn-sm');
+  reopenBtn.textContent = 'Reopen all';
+  reopenBtn.addEventListener('click', () => callbacks.onReopen(cluster, card));
+
+  const archiveBtn = el('button', 'btn btn-secondary btn-sm');
+  archiveBtn.textContent = 'Archive with summary';
+  archiveBtn.addEventListener('click', () => callbacks.onArchive(cluster, card, archiveBtn));
+
+  const snoozeLabel = el('span', 'snooze-label');
+  snoozeLabel.textContent = 'Snooze:';
+  const snoozeGroup = el('div', 'snooze-group');
+
+  [
+    { label: 'Tonight', fn: snoozeTonight },
+    { label: 'Tomorrow', fn: snoozeTomorrow },
+    { label: 'Weekend', fn: snoozeWeekend },
+  ].forEach(({ label, fn }) => {
+    const btn = el('button', 'btn btn-ghost btn-sm');
+    btn.textContent = label;
+    btn.addEventListener('click', () => callbacks.onSnooze(cluster, card, fn()));
+    snoozeGroup.appendChild(btn);
+  });
+
+  actions.appendChild(reopenBtn);
+  actions.appendChild(archiveBtn);
+  actions.appendChild(snoozeLabel);
+  actions.appendChild(snoozeGroup);
+  card.appendChild(actions);
+
+  return card;
+};
+
+// ─── Card fade-out ────────────────────────────────────────────────────────────
+
+const fadeOutCard = (card) =>
+  new Promise((resolve) => {
+    card.classList.add('fading');
+    card.addEventListener('transitionend', () => {
+      card.remove();
+      resolve();
+    }, { once: true });
+  });
+
+// ─── Global toolbar ───────────────────────────────────────────────────────────
+
+const renderGlobalActions = (clusters, sessionTabs, apiKey, onAllDone) => {
+  const bar = el('div', 'header-actions');
+
+  const reopenAll = el('button', 'btn btn-primary');
+  reopenAll.textContent = 'Reopen everything';
+  reopenAll.addEventListener('click', async () => {
+    for (const cluster of clusters.filter((c) => c.status === 'pending')) {
+      const tabs = sessionTabs.filter((t) => cluster.tabIds.includes(t.id));
+      for (const t of tabs) {
+        try { await chrome.tabs.create({ url: t.url }); } catch { /* skip */ }
+      }
+      cluster.status = 'reopened';
+    }
+    await setClusters(clusters);
+    onAllDone();
+  });
+
+  const archiveAll = el('button', 'btn btn-secondary');
+  archiveAll.textContent = 'Archive all';
+  archiveAll.addEventListener('click', async () => {
+    archiveAll.disabled = true;
+    archiveAll.textContent = 'Archiving…';
+    const pending = clusters.filter((c) => c.status === 'pending');
+    const archived = [];
+    for (const cluster of pending) {
+      const tabs = sessionTabs.filter((t) => cluster.tabIds.includes(t.id));
+      for (const t of tabs) {
+        const archTab = await summariseTab(t, apiKey, cluster.id);
+        archived.push({ ...archTab, clusterLabel: cluster.label, clusterDescription: cluster.description });
+      }
+      cluster.status = 'archived';
+    }
+    await appendToArchive(archived);
+    await setClusters(clusters);
+    onAllDone();
+    loadAndRenderArchive();
+  });
+
+  const dismiss = el('button', 'btn btn-ghost');
+  dismiss.textContent = 'Dismiss';
+  dismiss.addEventListener('click', async () => {
+    await setClusters([]);
+    await setLastSessionTabs([]);
+    onAllDone();
+  });
+
+  bar.appendChild(reopenAll);
+  bar.appendChild(archiveAll);
+  bar.appendChild(dismiss);
+  return bar;
+};
+
+// ─── Main render ──────────────────────────────────────────────────────────────
+
+const renderClusters = (clusters, sessionTabs, apiKey) => {
+  const content = $('content');
+  content.innerHTML = '';
+
+  if (clusters.length === 0) {
+    content.appendChild(renderEmptyState());
+    $('subtitle').textContent = 'Nothing to restore.';
+    return;
+  }
+
+  const pending = clusters.filter((c) => c.status === 'pending');
+  $('subtitle').textContent =
+    `${pending.length} task group${pending.length !== 1 ? 's' : ''} from your last session`;
+
+  // Replace header actions
+  const headerActions = $('header-actions');
+  const newActions = renderGlobalActions(clusters, sessionTabs, apiKey, () =>
+    renderClusters(clusters.filter((c) => c.status === 'pending'), sessionTabs, apiKey)
+  );
+  newActions.id = 'header-actions';
+  headerActions.replaceWith(newActions);
+
+  const grid = el('div', 'cluster-grid');
+
+  const callbacks = {
+    onReopen: async (cluster, card) => {
+      const tabs = sessionTabs.filter((t) => cluster.tabIds.includes(t.id));
+      for (const t of tabs) {
+        try { await chrome.tabs.create({ url: t.url }); } catch { /* skip */ }
+      }
+      cluster.status = 'reopened';
+      await setClusters(clusters);
+      await fadeOutCard(card);
+    },
+
+    onArchive: async (cluster, card, btn) => {
+      btn.disabled = true;
+      btn.textContent = 'Summarising…';
+      const tabs = sessionTabs.filter((t) => cluster.tabIds.includes(t.id));
+      const archived = await Promise.all(
+        tabs.map(async (t) => {
+          const archTab = await summariseTab(t, apiKey, cluster.id);
+          return { ...archTab, clusterLabel: cluster.label, clusterDescription: cluster.description };
+        })
+      );
+      await appendToArchive(archived);
+      cluster.status = 'archived';
+      await setClusters(clusters);
+      await fadeOutCard(card);
+      loadAndRenderArchive();
+    },
+
+    onSnooze: async (cluster, card, until) => {
+      cluster.status = 'snoozed';
+      cluster.snoozeUntil = until;
+      await setClusters(clusters);
+      const delayMinutes = Math.max(1, Math.round((until - Date.now()) / 60000));
+      await chrome.alarms.create(`${ALARM_NAMES.SNOOZE_PREFIX}${cluster.id}`, {
+        delayInMinutes: delayMinutes,
+      });
+      await fadeOutCard(card);
+    },
+  };
+
+  clusters
+    .filter((c) => c.status === 'pending')
+    .forEach((cluster, i) => {
+      grid.appendChild(renderClusterCard(cluster, sessionTabs, i, callbacks));
+    });
+
+  content.appendChild(grid);
+};
+
+// ─── Idle heatmap ─────────────────────────────────────────────────────────────
+
+/**
+ * Returns a CSS class name for the tab age heatmap based on idle duration.
+ * @param {number} idleMs — milliseconds since last active
+ * @returns {'idle-green'|'idle-amber'|'idle-red'}
+ */
+const idleHeatmapClass = (idleMs) => {
+  if (idleMs >= CONFIG.HEATMAP_RED_MS) return 'idle-red';
+  if (idleMs >= CONFIG.HEATMAP_AMBER_MS) return 'idle-amber';
+  return 'idle-green';
+};
+
+/**
+ * Returns a human-readable idle label, e.g. "2h idle".
+ * @param {number} idleMs
+ * @returns {string}
+ */
+const idleLabel = (idleMs) => {
+  const mins = Math.floor(idleMs / 60000);
+  if (mins < 1) return 'just active';
+  if (mins < 60) return `${mins}m idle`;
+  return `${Math.floor(mins / 60)}h idle`;
+};
+
+// ─── Eval state reconciliation ────────────────────────────────────────────────
+
+/**
+ * Reconciles a cached EvalState against the current set of open tabs.
+ * Removes entries for tabs that have closed or navigated to a new URL.
+ * Returns the cleaned result plus the tabs that still need analysis.
+ *
+ * @param {import('./lib/storage.js').EvalState} cachedState
+ * @param {chrome.tabs.Tab[]} chromeTabs
+ * @returns {{ result: import('./lib/evaluator.js').EvalResult, analyzedUrls: Object.<string,string>, newTabs: chrome.tabs.Tab[] }}
+ */
+const reconcileEvalState = (cachedState, chromeTabs) => {
+  const currentIds = new Set(chromeTabs.map((t) => String(t.id)));
+  const currentUrls = Object.fromEntries(chromeTabs.map((t) => [String(t.id), t.url ?? '']));
+  const analyzedUrls = cachedState.analyzedUrls ?? {};
+
+  // Tabs that navigated to a new URL since last analysis
+  const changedIds = new Set(
+    chromeTabs
+      .filter((t) => {
+        const id = String(t.id);
+        const prev = analyzedUrls[id];
+        return prev !== undefined && prev !== (t.url ?? '');
+      })
+      .map((t) => String(t.id))
+  );
+
+  // A suggestion entry is still valid if the tab is open and URL unchanged
+  const isValid = (s) => currentIds.has(s.tabId) && !changedIds.has(s.tabId);
+
+  const clusters = cachedState.result.clusters
+    .map((c) => ({ ...c, tabs: c.tabs.filter(isValid) }))
+    .filter((c) => c.tabs.length > 0);
+  const unclustered = cachedState.result.unclustered.filter(isValid);
+
+  const analyzedTabIds = new Set([
+    ...clusters.flatMap((c) => c.tabs.map((s) => s.tabId)),
+    ...unclustered.map((s) => s.tabId),
+  ]);
+
+  // Tabs open now but not in the analysis result (new + navigated tabs)
+  const newTabs = chromeTabs.filter((t) => {
+    const url = t.url ?? '';
+    return url && !isSkippedUrl(url) && !isSensitive(url) && !analyzedTabIds.has(String(t.id));
+  });
+
+  return {
+    result: { clusters, unclustered },
+    analyzedUrls: Object.fromEntries([...analyzedTabIds].map((id) => [id, currentUrls[id] ?? ''])),
+    newTabs,
+  };
+};
+
+/**
+ * Builds the analyzedUrls map from a final merged result and the current tab list.
+ * @param {import('./lib/evaluator.js').EvalResult} result
+ * @param {chrome.tabs.Tab[]} chromeTabs
+ * @returns {Object.<string, string>}
+ */
+const buildAnalyzedUrls = (result, chromeTabs) => {
+  const urlMap = Object.fromEntries(chromeTabs.map((t) => [String(t.id), t.url ?? '']));
+  const allIds = [
+    ...result.clusters.flatMap((c) => c.tabs.map((s) => s.tabId)),
+    ...result.unclustered.map((s) => s.tabId),
+  ];
+  return Object.fromEntries(allIds.map((id) => [id, urlMap[id] ?? '']));
+};
+
+// ─── Evaluate open tabs panel ─────────────────────────────────────────────────
+
+/**
+ * Renders the loading state inside the eval panel.
+ * @param {HTMLElement} panel
+ * @param {string} [msg]
+ */
+const showEvalLoading = (panel, msg = 'Summarising tabs…') => {
+  panel.innerHTML = `
+    <div class="eval-loading">
+      <div class="eval-spinner"></div>
+      <span class="eval-loading-text">${msg}</span>
+    </div>
+  `;
+};
+
+/**
+ * Updates the loading message in place (during streaming progress).
+ * @param {HTMLElement} panel
+ * @param {string} msg
+ */
+const updateEvalLoadingText = (panel, msg) => {
+  const span = panel.querySelector('.eval-loading-text');
+  if (span) span.textContent = msg;
+};
+
+/**
+ * Formats a token count compactly: "1,240" or "1.2K".
+ * @param {number} n
+ * @returns {string}
+ */
+const fmtTokens = (n) => n >= 1000 ? `${(n / 1000).toFixed(1)}K` : String(n);
+
+/**
+ * Builds a compact token usage line for display.
+ * e.g. "Haiku 1.2K↓ 380↑  ·  Sonnet 440↓ 120↑  ·  892 cached"
+ * @param {{ haiku: import('./lib/evaluator.js').TokenUsage, sonnet: import('./lib/evaluator.js').TokenUsage }} usage
+ * @returns {string}
+ */
+const formatUsageLine = (usage) => {
+  const parts = [];
+  const { haiku, sonnet } = usage;
+
+  if (haiku.inputTokens > 0 || haiku.outputTokens > 0) {
+    parts.push(`Haiku ${fmtTokens(haiku.inputTokens)}↓ ${fmtTokens(haiku.outputTokens)}↑`);
+  }
+  if (sonnet.inputTokens > 0 || sonnet.outputTokens > 0) {
+    parts.push(`Sonnet ${fmtTokens(sonnet.inputTokens)}↓ ${fmtTokens(sonnet.outputTokens)}↑`);
+  }
+
+  const totalCached = (haiku.cacheReadTokens ?? 0) + (sonnet.cacheReadTokens ?? 0);
+  if (totalCached > 0) {
+    parts.push(`${fmtTokens(totalCached)} cached`);
+  }
+
+  return parts.join('  ·  ');
+};
+
+/**
+ * Renders a single tab row inside the eval panel.
+ * @param {chrome.tabs.Tab} tab
+ * @param {import('./lib/evaluator.js').TabSuggestion} suggestion
+ * @param {number} idleMs — milliseconds since this tab was last active
+ * @param {boolean} isDuplicate — true if another open tab shares the same domain
+ * @returns {HTMLElement}
+ */
+const renderEvalEntry = (tab, suggestion, idleMs = 0, isDuplicate = false) => {
+  const domain = tab.url ? new URL(tab.url).hostname : '';
+  const row = el('div', `eval-entry ${idleHeatmapClass(idleMs)}`);
+  row.dataset.tabId = suggestion.tabId;
+
+  const favicon = el('img', 'eval-favicon');
+  favicon.src = letterAvatar(domain);
+  favicon.alt = '';
+
+  const body = el('div', 'eval-entry-body');
+  const title = el('div', 'eval-entry-title');
+  title.textContent = truncate(tab.title || domain, 60);
+  title.title = tab.title ?? '';
+
+  const domainRow = el('div', 'eval-entry-domain-row');
+  const domainEl = el('span', 'eval-entry-domain');
+  domainEl.textContent = domain;
+  const idleEl = el('span', `eval-idle-label ${idleHeatmapClass(idleMs)}`);
+  idleEl.textContent = idleLabel(idleMs);
+  domainRow.appendChild(domainEl);
+  if (isDuplicate) {
+    const dupBadge = el('span', 'eval-dup-badge');
+    dupBadge.textContent = 'duplicate';
+    domainRow.appendChild(dupBadge);
+  }
+  domainRow.appendChild(idleEl);
+
+  const summary = el('div', 'eval-entry-summary');
+  summary.textContent = suggestion.summary;
+
+  const reason = el('div', 'eval-entry-reason');
+  reason.textContent = `💡 ${suggestion.reason}`;
+
+  body.appendChild(title);
+  body.appendChild(domainRow);
+  body.appendChild(summary);
+  body.appendChild(reason);
+
+  const actions = el('div', 'eval-entry-actions');
+
+  const gotoBtn = el('button', 'btn btn-sm btn-ghost');
+  gotoBtn.textContent = '↗ Go to tab';
+  gotoBtn.addEventListener('click', async () => {
+    try {
+      await chrome.tabs.update(Number(suggestion.tabId), { active: true });
+      await chrome.windows.focus(tab.windowId);
+    } catch { /* tab may have closed */ }
+  });
+
+  const closeBtn = el('button', 'btn btn-sm btn-close-tab');
+  closeBtn.textContent = 'Close';
+  closeBtn.addEventListener('click', async () => {
+    try {
+      await chrome.tabs.remove(Number(suggestion.tabId));
+      row.classList.add('dismissed');
+      row.addEventListener('transitionend', () => row.remove(), { once: true });
+    } catch {
+      row.remove();
+    }
+  });
+
+  const keepBtn = el('button', 'btn btn-sm btn-keep-tab');
+  keepBtn.textContent = 'Keep';
+  keepBtn.addEventListener('click', () => {
+    row.classList.add('dismissed');
+    row.addEventListener('transitionend', () => row.remove(), { once: true });
+  });
+
+  actions.appendChild(gotoBtn);
+  actions.appendChild(closeBtn);
+  actions.appendChild(keepBtn);
+
+  row.appendChild(favicon);
+  row.appendChild(body);
+  row.appendChild(actions);
+
+  return row;
+};
+
+/**
+ * Renders a snooze action bar that appears when "Save for later" is clicked.
+ * @param {string[]} tabUrls
+ * @param {string} label
+ * @param {string} description
+ * @param {HTMLElement} section
+ * @returns {HTMLElement}
+ */
+const renderSnoozeBar = (tabUrls, label, description, section) => {
+  const bar = el('div', 'eval-snooze-bar');
+  const hint = el('span', 'snooze-label');
+  hint.textContent = 'Reopen:';
+  bar.appendChild(hint);
+
+  const options = [
+    { label: 'Tonight', fn: snoozeTonight },
+    { label: 'Tomorrow', fn: snoozeTomorrow },
+    { label: 'Weekend', fn: snoozeWeekend },
+  ];
+
+  options.forEach(({ label: optLabel, fn }) => {
+    const btn = el('button', 'btn btn-sm btn-secondary');
+    btn.textContent = optLabel;
+    btn.addEventListener('click', async () => {
+      const until = fn();
+      const id = generateId();
+      await appendToSnoozeQueue({ id, label, description, tabUrls, snoozeUntil: until });
+      try {
+        await chrome.tabs.remove(
+          Array.from(section.querySelectorAll('.eval-entry'))
+            .map((r) => Number(r.dataset.tabId))
+            .filter(Boolean)
+        );
+      } catch { /* partial ok */ }
+      const delayMinutes = Math.max(1, Math.round((until - Date.now()) / 60000));
+      await chrome.alarms.create(
+        `${ALARM_NAMES.LIVE_SNOOZE_PREFIX}${id}`,
+        { delayInMinutes: delayMinutes }
+      );
+      section.classList.add('fading');
+      section.addEventListener('transitionend', () => section.remove(), { once: true });
+    });
+    bar.appendChild(btn);
+  });
+
+  const cancelBtn = el('button', 'btn btn-sm btn-ghost');
+  cancelBtn.textContent = 'Cancel';
+  cancelBtn.addEventListener('click', () => bar.remove());
+  bar.appendChild(cancelBtn);
+
+  return bar;
+};
+
+/**
+ * Renders a full cluster section: heading + actions + tab entries.
+ * @param {{label:string, description:string, tabs:import('./lib/evaluator.js').TabSuggestion[]}} cluster
+ * @param {Object.<string, chrome.tabs.Tab>} tabMap
+ * @param {Object.<string, import('./lib/tabTracker.js').TabRecord>} recordMap
+ * @param {Object.<string, number>} domainCounts — domain → open tab count
+ * @param {string[]} allTabIds — all tab IDs across every cluster, for focus mode
+ * @param {string} color
+ * @returns {HTMLElement}
+ */
+const renderEvalClusterSection = (cluster, tabMap, recordMap, domainCounts, allTabIds, color) => {
+  const section = el('div', 'eval-cluster-section');
+  const now = Date.now();
+
+  // Cluster-level idle time = longest idle among its tabs
+  const clusterIdleMs = Math.max(
+    0,
+    ...cluster.tabs.map((s) => now - (recordMap[s.tabId]?.lastActiveAt ?? now))
+  );
+  const isStale = clusterIdleMs >= CONFIG.STALE_TAB_THRESHOLD_MS;
+
+  // ── Heading ──
+  const heading = el('div', 'eval-cluster-heading');
+  const dot = el('div', 'cluster-dot');
+  dot.style.background = color;
+
+  const info = el('div', 'eval-cluster-info');
+  const nameRow = el('div', 'eval-cluster-name-row');
+  const name = el('span', 'eval-cluster-name');
+  name.textContent = cluster.label;
+  nameRow.appendChild(name);
+  if (isStale) {
+    const staleBadge = el('span', 'eval-stale-badge');
+    staleBadge.textContent = `Idle ${Math.floor(clusterIdleMs / 3600000)}h`;
+    nameRow.appendChild(staleBadge);
+  }
+  const desc = el('div', 'eval-cluster-desc');
+  desc.textContent = cluster.description;
+  info.appendChild(nameRow);
+  info.appendChild(desc);
+
+  // ── Cluster actions ──
+  const clusterActions = el('div', 'eval-cluster-actions');
+
+  const newWindowBtn = el('button', 'btn btn-sm btn-ghost');
+  newWindowBtn.textContent = '⊞ New window';
+  newWindowBtn.addEventListener('click', async () => {
+    const tabIds = cluster.tabs.map((s) => Number(s.tabId)).filter((id) => tabMap[String(id)]);
+    if (tabIds.length === 0) return;
+    try {
+      // Create window with the first tab moved into it, then move the rest
+      const win = await chrome.windows.create({ tabId: tabIds[0] });
+      if (tabIds.length > 1) {
+        await chrome.tabs.move(tabIds.slice(1), { windowId: win.id, index: -1 });
+      }
+      await chrome.windows.focus(win.id);
+    } catch { /* ignore */ }
+  });
+
+  const focusBtn = el('button', 'btn btn-sm btn-ghost');
+  focusBtn.textContent = '◎ Focus';
+  focusBtn.addEventListener('click', async () => {
+    const clusterIds = new Set(cluster.tabs.map((s) => s.tabId));
+    const otherIds = allTabIds.filter((id) => !clusterIds.has(id)).map(Number);
+    if (otherIds.length === 0) return;
+    const confirmed = window.confirm(
+      `Focus on "${cluster.label}"?\n\nThis will close ${otherIds.length} other tab${otherIds.length !== 1 ? 's' : ''}.`
+    );
+    if (!confirmed) return;
+    try { await chrome.tabs.remove(otherIds); } catch { /* partial ok */ }
+    section.parentElement?.querySelectorAll('.eval-cluster-section').forEach((s) => {
+      if (s !== section) s.remove();
+    });
+  });
+
+  const closeAllBtn = el('button', 'btn btn-sm btn-close-tab');
+  closeAllBtn.textContent = 'Close all';
+  closeAllBtn.addEventListener('click', async () => {
+    const ids = cluster.tabs.map((s) => Number(s.tabId));
+    try { await chrome.tabs.remove(ids); } catch { /* partial ok */ }
+    section.classList.add('fading');
+    section.addEventListener('transitionend', () => section.remove(), { once: true });
+  });
+
+  const saveBtn = el('button', `btn btn-sm ${isStale ? 'btn-primary' : 'btn-secondary'}`);
+  saveBtn.textContent = isStale ? 'Suspend task' : 'Save for later';
+  const showSnoozeBar = () => {
+    if (section.querySelector('.eval-snooze-bar')) return;
+    const tabUrls = cluster.tabs.map((s) => tabMap[s.tabId]?.url).filter(Boolean);
+    const firstEntry = section.querySelector('.eval-entry');
+    section.insertBefore(
+      renderSnoozeBar(tabUrls, cluster.label, cluster.description, section),
+      firstEntry
+    );
+  };
+  saveBtn.addEventListener('click', showSnoozeBar);
+
+  clusterActions.appendChild(newWindowBtn);
+  clusterActions.appendChild(focusBtn);
+  clusterActions.appendChild(closeAllBtn);
+  clusterActions.appendChild(saveBtn);
+
+  heading.appendChild(dot);
+  heading.appendChild(info);
+  heading.appendChild(clusterActions);
+  section.appendChild(heading);
+
+  // ── Tab entries ──
+  cluster.tabs.forEach((s) => {
+    const tab = tabMap[s.tabId];
+    if (!tab) return;
+    const idleMs = now - (recordMap[s.tabId]?.lastActiveAt ?? now);
+    const isDuplicate = (domainCounts[domainOf(tab.url ?? '')] ?? 0) > 1;
+    section.appendChild(renderEvalEntry(tab, s, idleMs, isDuplicate));
+  });
+
+  // Auto-reveal snooze bar for stale tasks after entries are in the DOM
+  if (isStale) showSnoozeBar();
+
+  return section;
+};
+
+/**
+ * Renders the "Unanalysed tabs" section — tabs open but not yet evaluated by Claude.
+ * @param {chrome.tabs.Tab[]} newTabs
+ * @param {Object.<string, import('./lib/tabTracker.js').TabRecord>} tabRecords
+ * @returns {HTMLElement}
+ */
+const renderUnanalysedSection = (newTabs, tabRecords) => {
+  const section = el('div', 'eval-cluster-section');
+  const now = Date.now();
+
+  const heading = el('div', 'eval-cluster-heading');
+  const dot = el('div', 'cluster-dot');
+  dot.style.background = '#4a5280';
+
+  const info = el('div', 'eval-cluster-info');
+  const nameRow = el('div', 'eval-cluster-name-row');
+  const name = el('span', 'eval-cluster-name');
+  name.textContent = `${newTabs.length} unanalysed tab${newTabs.length !== 1 ? 's' : ''}`;
+  nameRow.appendChild(name);
+  const desc = el('div', 'eval-cluster-desc');
+  desc.textContent = 'Opened or navigated since last analysis. Click Summarise to evaluate.';
+  info.appendChild(nameRow);
+  info.appendChild(desc);
+
+  const analyseBtn = el('button', 'btn btn-sm btn-primary');
+  analyseBtn.textContent = `Analyse ${newTabs.length} tab${newTabs.length !== 1 ? 's' : ''}`;
+  analyseBtn.addEventListener('click', () => $('eval-btn').click());
+
+  const clusterActions = el('div', 'eval-cluster-actions');
+  clusterActions.appendChild(analyseBtn);
+
+  heading.appendChild(dot);
+  heading.appendChild(info);
+  heading.appendChild(clusterActions);
+  section.appendChild(heading);
+
+  newTabs.forEach((tab) => {
+    const domain = domainOf(tab.url ?? '');
+    const record = tabRecords[String(tab.id)];
+    const idleMs = record?.lastActiveAt ? now - record.lastActiveAt : 0;
+
+    const row = el('div', `eval-entry eval-entry-unanalysed ${idleHeatmapClass(idleMs)}`);
+
+    const favicon = el('img', 'eval-favicon');
+    favicon.src = letterAvatar(domain);
+    favicon.alt = '';
+
+    const body = el('div', 'eval-entry-body');
+    const title = el('div', 'eval-entry-title');
+    title.textContent = truncate(tab.title || domain, 60);
+    title.title = tab.title ?? '';
+
+    const domainRow = el('div', 'eval-entry-domain-row');
+    const domainEl = el('span', 'eval-entry-domain');
+    domainEl.textContent = domain;
+    const idleEl = el('span', `eval-idle-label ${idleHeatmapClass(idleMs)}`);
+    idleEl.textContent = idleLabel(idleMs);
+    domainRow.appendChild(domainEl);
+    domainRow.appendChild(idleEl);
+
+    body.appendChild(title);
+    body.appendChild(domainRow);
+
+    row.appendChild(favicon);
+    row.appendChild(body);
+    section.appendChild(row);
+  });
+
+  return section;
+};
+
+/**
+ * Renders the full evaluation panel grouped by task cluster.
+ * @param {import('./lib/evaluator.js').EvalResult} result
+ * @param {chrome.tabs.Tab[]} chromeTabs
+ * @param {Object.<string, import('./lib/tabTracker.js').TabRecord>} tabRecords
+ * @param {HTMLElement} panel
+ * @param {chrome.tabs.Tab[]} [newTabs] — tabs not yet analysed, shown at the bottom
+ * @param {{ haiku: import('./lib/evaluator.js').TokenUsage, sonnet: import('./lib/evaluator.js').TokenUsage }|null} [usage]
+ */
+const renderEvalPanel = (result, chromeTabs, tabRecords, panel, newTabs = [], usage = null) => {
+  const { clusters, unclustered } = result;
+  const tabMap = Object.fromEntries(chromeTabs.map((t) => [String(t.id), t]));
+
+  const allSuggestions = [...clusters.flatMap((c) => c.tabs), ...unclustered];
+  const toCloseCount = allSuggestions.filter((s) => s.action === 'close').length;
+  const totalTabs = allSuggestions.length;
+  const allTabIds = allSuggestions.map((s) => s.tabId);
+
+  // Domain counts for duplicate detection
+  const domainCounts = {};
+  allSuggestions.forEach((s) => {
+    const d = domainOf(tabMap[s.tabId]?.url ?? '');
+    if (d) domainCounts[d] = (domainCounts[d] ?? 0) + 1;
+  });
+  const dupDomains = Object.values(domainCounts).filter((c) => c > 1).length;
+
+  const now = Date.now();
+  const staleCount = clusters.filter((c) =>
+    c.tabs.every((s) => now - (tabRecords[s.tabId]?.lastActiveAt ?? now) >= CONFIG.STALE_TAB_THRESHOLD_MS)
+  ).length;
+
+  panel.innerHTML = '';
+
+  // ── Panel header ──
+  const header = el('div', 'eval-panel-header');
+  const headLeft = el('div', '');
+  const headTitle = el('div', 'eval-panel-title');
+  headTitle.textContent = 'What you\'re working on';
+  const headMeta = el('div', 'eval-panel-meta');
+  const metaParts = [
+    `${clusters.length} task${clusters.length !== 1 ? 's' : ''}`,
+    `${totalTabs} tab${totalTabs !== 1 ? 's' : ''}`,
+    toCloseCount > 0 ? `${toCloseCount} to close` : null,
+    dupDomains > 0 ? `${dupDomains} duplicate domain${dupDomains !== 1 ? 's' : ''}` : null,
+    staleCount > 0 ? `${staleCount} idle task${staleCount !== 1 ? 's' : ''}` : null,
+  ].filter(Boolean);
+  headMeta.textContent = metaParts.join(' · ');
+  headLeft.appendChild(headTitle);
+  headLeft.appendChild(headMeta);
+
+  if (usage) {
+    const usageLine = el('div', 'eval-token-usage');
+    usageLine.textContent = formatUsageLine(usage);
+    headLeft.appendChild(usageLine);
+  }
+
+  const headActions = el('div', 'eval-panel-actions');
+
+  if (toCloseCount > 0) {
+    const closeAllBtn = el('button', 'btn btn-sm btn-close-tab');
+    closeAllBtn.textContent = `Close all ${toCloseCount} suggested`;
+    closeAllBtn.addEventListener('click', async () => {
+      const ids = allSuggestions.filter((s) => s.action === 'close').map((s) => Number(s.tabId));
+      try { await chrome.tabs.remove(ids); } catch { /* partial ok */ }
+      panel.innerHTML = '';
+    });
+    headActions.appendChild(closeAllBtn);
+  }
+
+  const dismissBtn = el('button', 'btn btn-sm btn-ghost');
+  dismissBtn.textContent = 'Dismiss';
+  dismissBtn.addEventListener('click', () => {
+    panel.innerHTML = '';
+    try { chrome.action.setBadgeText({ text: '' }); } catch { /* ignore */ }
+  });
+  headActions.appendChild(dismissBtn);
+
+  header.appendChild(headLeft);
+  header.appendChild(headActions);
+  panel.appendChild(header);
+
+  if (totalTabs === 0) {
+    const empty = el('div', 'eval-empty');
+    empty.textContent = 'No tabs to evaluate.';
+    panel.appendChild(empty);
+    return;
+  }
+
+  // ── Cluster sections ──
+  clusters.forEach((cluster, i) => {
+    const color = CLUSTER_COLORS[i % CLUSTER_COLORS.length];
+    panel.appendChild(renderEvalClusterSection(cluster, tabMap, tabRecords, domainCounts, allTabIds, color));
+  });
+
+  // ── Unclustered ──
+  if (unclustered.length > 0) {
+    panel.appendChild(renderEvalClusterSection(
+      { label: 'Other tabs', description: 'Tabs that didn\'t fit a clear task.', tabs: unclustered },
+      tabMap, tabRecords, domainCounts, allTabIds, '#4a5280'
+    ));
+  }
+
+  // ── Unanalysed tabs (new since last run) ──
+  if (newTabs.length > 0) {
+    panel.appendChild(renderUnanalysedSection(newTabs, tabRecords));
+  }
+};
+
+/**
+ * Handles the "Summarise open tabs" button click.
+ *
+ * Efficiency stack applied in order:
+ *  1. Hash check    — skip all API calls if no tab has opened/closed/navigated.
+ *  2. Summary cache — Haiku is skipped for tabs whose URL hasn't changed.
+ *  3. Two-phase     — Haiku (fast/cheap) for summaries, Sonnet for clustering only.
+ *  4. Streaming     — Haiku response streams live, updating the progress indicator.
+ *  5. Prompt cache  — both system prompts carry cache_control for repeat calls.
+ *  6. Domain dedup  — only the primary tab per domain sends a full page extract.
+ *
+ * @param {string} apiKey
+ */
+const handleEvaluate = async (apiKey) => {
+  const panel = $('eval-panel');
+  const btn = $('eval-btn');
+
+  btn.disabled = true;
+  showEvalLoading(panel);
+
+  try {
+    const [chromeTabs, tabRecords, cachedState, summaryCache] = await Promise.all([
+      chrome.tabs.query({}),
+      getTabs(),
+      getEvalState(),
+      getTabSummaryCache(),
+    ]);
+
+    // ── Hash-based skip ───────────────────────────────────────────────────────
+    const tabsHash = computeTabsHash(chromeTabs);
+    if (cachedState?.tabsHash === tabsHash && cachedState.result) {
+      renderEvalPanel(cachedState.result, chromeTabs, tabRecords, panel, []);
+      return;
+    }
+
+    // ── Two-phase evaluation (Haiku + Sonnet) with summary cache ─────────────
+    // onProgress receives (msg, haikuUsageSoFar|null) — show token count mid-stream
+    let liveHaikuUsage = null;
+    const { result, summaryCache: updatedCache, usage } = await evaluateOpenTabs(
+      chromeTabs,
+      tabRecords,
+      apiKey,
+      summaryCache,
+      {
+        onProgress: (msg, haikuUsage) => {
+          if (haikuUsage) liveHaikuUsage = haikuUsage;
+          const tokenHint = liveHaikuUsage
+            ? ` (${fmtTokens(liveHaikuUsage.inputTokens + liveHaikuUsage.outputTokens)} tokens so far)`
+            : '';
+          updateEvalLoadingText(panel, msg + tokenHint);
+        },
+      }
+    );
+
+    // Persist updated cache and eval state in parallel
+    await Promise.all([
+      setTabSummaryCache(updatedCache),
+      setEvalState({ result, analyzedUrls: buildAnalyzedUrls(result, chromeTabs), tabsHash }),
+    ]);
+
+    renderEvalPanel(result, chromeTabs, tabRecords, panel, [], usage);
+  } catch (err) {
+    console.error('[TabMemory] handleEvaluate failed:', err);
+    panel.innerHTML = '';
+    const errDiv = el('div', 'eval-empty');
+    const msg = el('p', '');
+    msg.textContent = `Evaluation failed: ${err.message}`;
+    const hint = el('small', '');
+    hint.textContent = 'Check the DevTools console (Extensions → TabMemory → Inspect) for details.';
+    errDiv.appendChild(msg);
+    errDiv.appendChild(hint);
+    panel.appendChild(errDiv);
+  } finally {
+    btn.disabled = false;
+  }
+};
+
+// ─── Archive section ──────────────────────────────────────────────────────────
+
+/**
+ * Groups archived tabs by clusterId, resolving labels from the tab itself
+ * (stamped at archive time) then from the clusters array as a fallback.
+ * @param {import('./lib/summariser.js').ArchivedTab[]} archivedTabs
+ * @param {import('./lib/clustering.js').Cluster[]} clusters
+ * @returns {{ clusterId:string, label:string, description:string, tabs:object[], archivedAt:number }[]}
+ */
+const groupArchiveTabs = (archivedTabs, clusters) => {
+  const clusterMeta = Object.fromEntries(
+    clusters.map((c) => [c.id, { label: c.label, description: c.description }])
+  );
+  const groups = {};
+  for (const tab of archivedTabs) {
+    const key = tab.clusterId ?? '_none';
+    if (!groups[key]) {
+      const fromStorage = tab.clusterId ? clusterMeta[tab.clusterId] : null;
+      groups[key] = {
+        clusterId: key,
+        label: tab.clusterLabel ?? fromStorage?.label ?? 'Past tabs',
+        description: tab.clusterDescription ?? fromStorage?.description ?? '',
+        tabs: [],
+        archivedAt: 0,
+      };
+    }
+    groups[key].tabs.push(tab);
+    if (tab.archivedAt > groups[key].archivedAt) groups[key].archivedAt = tab.archivedAt;
+  }
+  return Object.values(groups).sort((a, b) => b.archivedAt - a.archivedAt);
+};
+
+/**
+ * Renders a single archived tab row.
+ * @param {import('./lib/summariser.js').ArchivedTab} tab
+ * @returns {HTMLElement}
+ */
+const renderArchiveTab = (tab) => {
+  const row = el('div', 'archive-tab');
+
+  const favicon = el('img', 'eval-favicon');
+  favicon.src = letterAvatar(tab.domain);
+  favicon.alt = '';
+
+  const body = el('div', 'archive-tab-body');
+
+  const title = el('div', 'archive-tab-title');
+  title.textContent = truncate(tab.title || tab.domain, 64);
+  title.title = tab.title ?? '';
+
+  const domainEl = el('div', 'archive-tab-domain');
+  domainEl.textContent = tab.domain;
+
+  body.appendChild(title);
+  body.appendChild(domainEl);
+
+  if (tab.summary && tab.summary !== tab.title) {
+    const summary = el('div', 'archive-tab-summary');
+    summary.textContent = tab.summary;
+    body.appendChild(summary);
+  }
+
+  const openBtn = el('a', 'btn btn-sm btn-ghost archive-tab-open');
+  openBtn.textContent = '↗';
+  openBtn.title = 'Open tab';
+  openBtn.href = tab.url;
+  openBtn.target = '_blank';
+  openBtn.rel = 'noopener noreferrer';
+
+  row.appendChild(favicon);
+  row.appendChild(body);
+  row.appendChild(openBtn);
+  return row;
+};
+
+/**
+ * Renders one collapsible task group inside the archive section.
+ * @param {{ label:string, description:string, tabs:object[], archivedAt:number }} group
+ * @param {number} colorIndex
+ * @returns {HTMLDetailsElement}
+ */
+const renderArchiveGroup = (group, colorIndex) => {
+  const color = CLUSTER_COLORS[colorIndex % CLUSTER_COLORS.length];
+
+  const item = document.createElement('details');
+  item.className = 'archive-group';
+
+  const summary = document.createElement('summary');
+  summary.className = 'archive-group-summary';
+
+  const chevron = el('span', 'archive-chevron');
+  const dot = el('div', 'cluster-dot');
+  dot.style.background = color;
+  const labelEl = el('span', 'archive-group-label');
+  labelEl.textContent = group.label;
+  const metaEl = el('span', 'archive-group-meta');
+  metaEl.textContent = `${group.tabs.length} tab${group.tabs.length !== 1 ? 's' : ''} · ${timeAgo(group.archivedAt)}`;
+
+  summary.appendChild(chevron);
+  summary.appendChild(dot);
+  summary.appendChild(labelEl);
+  summary.appendChild(metaEl);
+  item.appendChild(summary);
+
+  const tabsList = el('div', 'archive-group-tabs');
+  group.tabs.forEach((tab) => tabsList.appendChild(renderArchiveTab(tab)));
+  item.appendChild(tabsList);
+
+  return item;
+};
+
+/**
+ * Renders the full collapsed "Past tasks" section.
+ * @param {import('./lib/summariser.js').ArchivedTab[]} archivedTabs
+ * @param {import('./lib/clustering.js').Cluster[]} clusters
+ * @returns {HTMLDetailsElement|null}
+ */
+const renderArchiveSection = (archivedTabs, clusters) => {
+  if (archivedTabs.length === 0) return null;
+
+  const groups = groupArchiveTabs(archivedTabs, clusters);
+
+  const section = document.createElement('details');
+  section.className = 'archive-section';
+
+  const summary = document.createElement('summary');
+  summary.className = 'archive-section-summary';
+
+  const chevron = el('span', 'archive-section-chevron');
+  const titleEl = el('span', 'archive-section-title');
+  titleEl.textContent = 'Past tasks';
+  const metaEl = el('span', 'archive-section-meta');
+  metaEl.textContent =
+    `${groups.length} task group${groups.length !== 1 ? 's' : ''} · ${archivedTabs.length} tab${archivedTabs.length !== 1 ? 's' : ''}`;
+
+  summary.appendChild(chevron);
+  summary.appendChild(titleEl);
+  summary.appendChild(metaEl);
+  section.appendChild(summary);
+
+  const body = el('div', 'archive-section-body');
+  groups.forEach((group, i) => body.appendChild(renderArchiveGroup(group, i)));
+
+  const footer = el('div', 'archive-section-footer');
+  const fullLink = el('button', 'btn btn-ghost btn-sm');
+  fullLink.textContent = 'Search full archive →';
+  fullLink.addEventListener('click', () => {
+    chrome.runtime.sendMessage({ type: 'GET_ARCHIVE_URL' }, ({ url }) => {
+      chrome.tabs.create({ url });
+    });
+  });
+  footer.appendChild(fullLink);
+  body.appendChild(footer);
+
+  section.appendChild(body);
+  return section;
+};
+
+/**
+ * Loads the archive from storage and re-renders the archive container.
+ * Safe to call multiple times — always replaces the previous render.
+ */
+const loadAndRenderArchive = async () => {
+  const container = $('archive-container');
+  if (!container) return;
+  const [archivedTabs, clusters] = await Promise.all([getArchive(), getClusters()]);
+  const section = renderArchiveSection(archivedTabs, clusters);
+  container.replaceChildren(section ?? document.createTextNode(''));
+};
+
+// ─── Idle nudge banner ────────────────────────────────────────────────────────
+
+/**
+ * Shows a banner above the eval panel nudging the user to review stale tasks.
+ * Clears the extension badge once shown.
+ * @param {number} count — number of stale task groups
+ */
+const showIdleNudge = (count) => {
+  if ($('idle-nudge')) return; // already shown
+  const nudge = el('div', 'idle-nudge');
+  nudge.id = 'idle-nudge';
+  nudge.innerHTML = `
+    <span class="idle-nudge-icon">⏱</span>
+    <span class="idle-nudge-text">
+      <strong>${count} idle task${count !== 1 ? 's' : ''}</strong> — you haven't touched these in a while.
+      Run <em>Summarise open tabs</em> to review or suspend them.
+    </span>
+    <button class="btn btn-sm btn-ghost idle-nudge-dismiss" id="idle-nudge-dismiss">✕</button>
+  `;
+  nudge.querySelector('#idle-nudge-dismiss').addEventListener('click', () => nudge.remove());
+
+  const evalPanel = $('eval-panel');
+  evalPanel.parentElement.insertBefore(nudge, evalPanel);
+
+  // Clear the badge now the user can see the prompt
+  try { chrome.action.setBadgeText({ text: '' }); } catch { /* ignore */ }
+};
+
+// ─── Bootstrap ────────────────────────────────────────────────────────────────
+
+const init = async () => {
+  const apiKey = await getApiKey();
+
+  // Wire evaluate button — always available once key is set
+  $('eval-btn').addEventListener('click', () => {
+    if (apiKey) handleEvaluate(apiKey);
+  });
+
+  if (!apiKey) {
+    $('subtitle').textContent = 'Setup required';
+    $('content').appendChild(
+      renderSetup(async (key) => {
+        $('content').innerHTML = '';
+        await boot(key, null);
+        loadAndRenderArchive();
+      })
+    );
+    return;
+  }
+
+  // Restore cached eval panel before the session clusters render
+  const [chromeTabs, tabRecords, cachedState] = await Promise.all([
+    chrome.tabs.query({}),
+    getTabs(),
+    getEvalState(),
+  ]);
+
+  if (cachedState) {
+    const reconciled = reconcileEvalState(cachedState, chromeTabs);
+    const hasContent =
+      reconciled.result.clusters.length > 0 ||
+      reconciled.result.unclustered.length > 0 ||
+      reconciled.newTabs.length > 0;
+
+    if (hasContent) {
+      renderEvalPanel(reconciled.result, chromeTabs, tabRecords, $('eval-panel'), reconciled.newTabs);
+      // Persist reconciled state (removes closed tabs, preserves tabsHash)
+      await setEvalState({
+        result: reconciled.result,
+        analyzedUrls: reconciled.analyzedUrls,
+        tabsHash: cachedState.tabsHash ?? null,
+      });
+    }
+  }
+
+  await boot(apiKey, tabRecords);
+  loadAndRenderArchive();
+};
+
+const boot = async (apiKey, liveTabs = null) => {
+  const [sessionTabs, existingClusters, fetchedLiveTabs] = await Promise.all([
+    getLastSessionTabs(),
+    getClusters(),
+    liveTabs ? Promise.resolve(null) : getTabs(),
+  ]);
+
+  const tabs = liveTabs ?? fetchedLiveTabs;
+
+  // Show idle nudge if stale tasks are open
+  const now = Date.now();
+  const staleDomains = new Set(
+    Object.values(tabs)
+      .filter((r) => r && !r.sensitive && (now - (r.lastActiveAt ?? now)) > CONFIG.STALE_TAB_THRESHOLD_MS)
+      .map((r) => r.domain)
+      .filter(Boolean)
+  );
+  if (staleDomains.size > 0) showIdleNudge(staleDomains.size);
+
+  if (existingClusters.length > 0) {
+    renderClusters(existingClusters, sessionTabs, apiKey);
+    return;
+  }
+
+  if (sessionTabs.length === 0) {
+    $('subtitle').textContent = 'Nothing to restore.';
+    $('content').appendChild(renderEmptyState());
+    return;
+  }
+
+  // Show skeleton while clustering
+  $('subtitle').textContent = 'Grouping your tabs with AI…';
+  $('content').appendChild(renderSkeletons(Math.min(3, sessionTabs.length)));
+
+  const clusters = await clusterTabs(sessionTabs, apiKey);
+  await setClusters(clusters);
+
+  renderClusters(clusters, sessionTabs, apiKey);
+};
+
+init().catch(console.error);

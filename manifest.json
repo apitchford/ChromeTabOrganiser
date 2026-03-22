@@ -1,0 +1,29 @@
+{
+  "manifest_version": 3,
+  "name": "TabMemory",
+  "version": "1.0.0",
+  "description": "Silently tracks your tabs and helps you restore, archive, or snooze previous sessions using Claude AI.",
+  "permissions": [
+    "tabs",
+    "storage",
+    "alarms",
+    "scripting",
+    "windows"
+  ],
+  "host_permissions": [
+    "*://*/*"
+  ],
+  "content_security_policy": {
+    "extension_pages": "script-src 'self'; object-src 'none'; default-src 'self';"
+  },
+  "background": {
+    "service_worker": "background.js",
+    "type": "module"
+  },
+  "chrome_url_overrides": {
+    "newtab": "newtab.html"
+  },
+  "action": {
+    "default_title": "TabMemory"
+  }
+}

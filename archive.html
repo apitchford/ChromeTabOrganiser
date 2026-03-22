@@ -1,0 +1,42 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>TabMemory — Archive</title>
+  <link rel="stylesheet" href="archive.css" />
+</head>
+<body>
+  <main class="page">
+    <header class="header">
+      <div>
+        <h1>Archive</h1>
+        <p class="header-sub" id="archive-count">Loading…</p>
+      </div>
+    </header>
+
+    <div class="search-bar">
+      <input
+        class="search-input"
+        id="search"
+        type="search"
+        placeholder="Search by title, domain, or summary…"
+        autocomplete="off"
+      />
+      <span class="result-count" id="result-count"></span>
+    </div>
+
+    <div class="archive-list" id="archive-list"></div>
+
+    <div class="clear-section">
+      <button class="btn btn-danger btn-sm" id="clear-btn">Clear archive</button>
+      <div class="clear-confirm" id="clear-confirm">
+        <span class="clear-confirm-label">Type <strong>clear</strong> to confirm:</span>
+        <input class="clear-confirm-input" id="clear-input" type="text" autocomplete="off" />
+      </div>
+    </div>
+  </main>
+
+  <script type="module" src="archive.js"></script>
+</body>
+</html>
