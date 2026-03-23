@@ -18,6 +18,8 @@ import {
   setEvalState,
   getTabSummaryCache,
   setTabSummaryCache,
+  getTooltipsEnabled,
+  setTooltipsEnabled,
 } from './lib/storage.js';
 import { clusterTabs } from './lib/clustering.js';
 import { summariseTab } from './lib/summariser.js';
@@ -27,6 +29,9 @@ import { truncate, timeAgo, generateId, letterAvatar, domainOf, isSkippedUrl, is
 const { TAB_PILL_MAX, TAB_PILL_TRUNCATE, SNOOZE_TONIGHT_HOUR, SNOOZE_TOMORROW_HOUR, SNOOZE_WEEKEND_HOUR, ALARM_NAMES } = CONFIG;
 
 const CLUSTER_COLORS = ['#7c6af7', '#43b88c', '#f5a623', '#e5534b', '#4ec9b0', '#c792ea', '#82aaff'];
+
+// Maps our hex cluster colours to the nearest Chrome tab group colour token.
+const CHROME_GROUP_COLORS = ['purple', 'green', 'orange', 'red', 'cyan', 'pink', 'blue'];
 
 // ─── Tab change detection ─────────────────────────────────────────────────────
 
@@ -81,6 +86,56 @@ const el = (tag, cls, html = '') => {
 };
 
 const $ = (id) => document.getElementById(id);
+
+// ─── Tooltip system ───────────────────────────────────────────────────────────
+
+let tooltipsEnabled = true;
+
+const tooltipEl = (() => {
+  const t = document.createElement('div');
+  t.id = 'tm-tooltip';
+  t.setAttribute('role', 'tooltip');
+  document.body.appendChild(t);
+  return t;
+})();
+
+const showTooltip = (anchor) => {
+  const text = anchor.dataset.tooltip;
+  if (!text || !tooltipsEnabled) return;
+  tooltipEl.textContent = text;
+  tooltipEl.classList.add('visible');
+  const rect = anchor.getBoundingClientRect();
+  // Position above; flip below if not enough room
+  const tipH = tooltipEl.offsetHeight;
+  const top = rect.top >= tipH + 10
+    ? rect.top - tipH - 8
+    : rect.bottom + 8;
+  const left = Math.max(8, Math.min(
+    rect.left + rect.width / 2 - tooltipEl.offsetWidth / 2,
+    window.innerWidth - tooltipEl.offsetWidth - 8
+  ));
+  tooltipEl.style.top = `${top + window.scrollY}px`;
+  tooltipEl.style.left = `${left}px`;
+};
+
+const hideTooltip = () => tooltipEl.classList.remove('visible');
+
+document.addEventListener('mouseover', (e) => {
+  const anchor = e.target.closest('[data-tooltip]');
+  if (anchor) showTooltip(anchor); else hideTooltip();
+});
+document.addEventListener('mouseout', (e) => {
+  if (e.target.closest('[data-tooltip]')) hideTooltip();
+});
+document.addEventListener('click', hideTooltip, { capture: true });
+
+/**
+ * Stamps a tooltip onto an element and returns it.
+ * @param {HTMLElement} element
+ * @param {string} text
+ * @returns {HTMLElement}
+ */
+const tip = (element, text) => { element.dataset.tooltip = text; return element; };
 
 // ─── Skeleton UI ──────────────────────────────────────────────────────────────
 
@@ -642,6 +697,7 @@ const renderEvalEntry = (tab, suggestion, idleMs = 0, isDuplicate = false) => {
 
   const gotoBtn = el('button', 'btn btn-sm btn-ghost');
   gotoBtn.textContent = '↗ Go to tab';
+  tip(gotoBtn, 'Switch focus to this tab');
   gotoBtn.addEventListener('click', async () => {
     try {
       await chrome.tabs.update(Number(suggestion.tabId), { active: true });
@@ -651,6 +707,7 @@ const renderEvalEntry = (tab, suggestion, idleMs = 0, isDuplicate = false) => {
 
   const closeBtn = el('button', 'btn btn-sm btn-close-tab');
   closeBtn.textContent = 'Close';
+  tip(closeBtn, 'Close this tab');
   closeBtn.addEventListener('click', async () => {
     try {
       await chrome.tabs.remove(Number(suggestion.tabId));
@@ -663,12 +720,32 @@ const renderEvalEntry = (tab, suggestion, idleMs = 0, isDuplicate = false) => {
 
   const keepBtn = el('button', 'btn btn-sm btn-keep-tab');
   keepBtn.textContent = 'Keep';
+  tip(keepBtn, 'Keep this tab and dismiss the suggestion');
   keepBtn.addEventListener('click', () => {
     row.classList.add('dismissed');
     row.addEventListener('transitionend', () => row.remove(), { once: true });
   });
 
+  const copyBtn = el('button', 'btn btn-sm btn-ghost');
+  copyBtn.textContent = '⎘ Copy URL';
+  tip(copyBtn, 'Copy tab URL to clipboard');
+  copyBtn.addEventListener('click', async () => {
+    if (!tab.url) return;
+    try {
+      await navigator.clipboard.writeText(tab.url);
+      copyBtn.textContent = '✓ Copied';
+      copyBtn.classList.add('btn-copied');
+      setTimeout(() => {
+        copyBtn.textContent = '⎘ Copy URL';
+        copyBtn.classList.remove('btn-copied');
+      }, 1500);
+    } catch {
+      /* clipboard access denied */
+    }
+  });
+
   actions.appendChild(gotoBtn);
+  actions.appendChild(copyBtn);
   actions.appendChild(closeBtn);
   actions.appendChild(keepBtn);
 
@@ -694,14 +771,15 @@ const renderSnoozeBar = (tabUrls, label, description, section) => {
   bar.appendChild(hint);
 
   const options = [
-    { label: 'Tonight', fn: snoozeTonight },
-    { label: 'Tomorrow', fn: snoozeTomorrow },
-    { label: 'Weekend', fn: snoozeWeekend },
+    { label: 'Tonight', fn: snoozeTonight, tooltip: 'Reopen this task tonight at 8 pm' },
+    { label: 'Tomorrow', fn: snoozeTomorrow, tooltip: 'Reopen this task tomorrow morning' },
+    { label: 'Weekend', fn: snoozeWeekend, tooltip: 'Reopen this task on the weekend' },
   ];
 
-  options.forEach(({ label: optLabel, fn }) => {
+  options.forEach(({ label: optLabel, fn, tooltip }) => {
     const btn = el('button', 'btn btn-sm btn-secondary');
     btn.textContent = optLabel;
+    tip(btn, tooltip);
     btn.addEventListener('click', async () => {
       const until = fn();
       const id = generateId();
@@ -771,6 +849,7 @@ const renderEvalClusterSection = (cluster, tabMap, recordMap, domainCounts, allT
 
   const tabCount = cluster.tabs.filter((s) => tabMap[s.tabId]).length;
   const toggleBtn = el('button', 'btn-tabs-toggle');
+  tip(toggleBtn, 'Expand or collapse the tabs in this task');
   const updateToggleLabel = (isCollapsed) => {
     toggleBtn.textContent = isCollapsed ? `▸ ${tabCount} tab${tabCount !== 1 ? 's' : ''}` : `▾ ${tabCount} tab${tabCount !== 1 ? 's' : ''}`;
   };
@@ -787,6 +866,7 @@ const renderEvalClusterSection = (cluster, tabMap, recordMap, domainCounts, allT
 
   const newWindowBtn = el('button', 'btn btn-sm btn-ghost');
   newWindowBtn.textContent = '⊞ New window';
+  tip(newWindowBtn, 'Move all tabs in this task to a new window');
   newWindowBtn.addEventListener('click', async () => {
     const tabIds = cluster.tabs.map((s) => Number(s.tabId)).filter((id) => tabMap[String(id)]);
     if (tabIds.length === 0) return;
@@ -800,8 +880,35 @@ const renderEvalClusterSection = (cluster, tabMap, recordMap, domainCounts, allT
     } catch { /* ignore */ }
   });
 
+  const chromeColor = CHROME_GROUP_COLORS[CLUSTER_COLORS.indexOf(color)] ?? 'grey';
+  const groupBtn = el('button', 'btn btn-sm btn-ghost');
+  groupBtn.textContent = '⬡ Group tabs';
+  tip(groupBtn, 'Create a Chrome tab group for all tabs in this task');
+  groupBtn.addEventListener('click', async () => {
+    const tabIds = cluster.tabs.map((s) => Number(s.tabId)).filter((id) => tabMap[String(id)]);
+    if (tabIds.length === 0) return;
+    try {
+      // chrome.tabs.group requires all tabs to be in the same window,
+      // so split by windowId and create one group per window.
+      const byWindow = {};
+      tabIds.forEach((id) => {
+        const wId = tabMap[String(id)].windowId;
+        (byWindow[wId] ??= []).push(id);
+      });
+      await Promise.all(
+        Object.values(byWindow).map(async (ids) => {
+          const groupId = await chrome.tabs.group({ tabIds: ids });
+          await chrome.tabGroups.update(groupId, { title: cluster.label, color: chromeColor });
+        })
+      );
+      groupBtn.textContent = '✓ Grouped';
+      groupBtn.disabled = true;
+    } catch { /* ignore */ }
+  });
+
   const focusBtn = el('button', 'btn btn-sm btn-ghost');
   focusBtn.textContent = '◎ Focus';
+  tip(focusBtn, 'Close all tabs not belonging to this task');
   focusBtn.addEventListener('click', async () => {
     const clusterIds = new Set(cluster.tabs.map((s) => s.tabId));
     const otherIds = allTabIds.filter((id) => !clusterIds.has(id)).map(Number);
@@ -818,6 +925,7 @@ const renderEvalClusterSection = (cluster, tabMap, recordMap, domainCounts, allT
 
   const closeAllBtn = el('button', 'btn btn-sm btn-close-tab');
   closeAllBtn.textContent = 'Close all';
+  tip(closeAllBtn, 'Close every tab in this task');
   closeAllBtn.addEventListener('click', async () => {
     const ids = cluster.tabs.map((s) => Number(s.tabId));
     try { await chrome.tabs.remove(ids); } catch { /* partial ok */ }
@@ -827,6 +935,7 @@ const renderEvalClusterSection = (cluster, tabMap, recordMap, domainCounts, allT
 
   const saveBtn = el('button', `btn btn-sm ${isStale ? 'btn-primary' : 'btn-secondary'}`);
   saveBtn.textContent = isStale ? 'Suspend task' : 'Save for later';
+  tip(saveBtn, 'Snooze this task — close its tabs and reopen them later');
 
   // ── Tab entries container (collapsible + drop zone for expanded state) ──
   const tabsContainer = el('div', 'eval-cluster-tabs-container');
@@ -887,6 +996,7 @@ const renderEvalClusterSection = (cluster, tabMap, recordMap, domainCounts, allT
   };
   saveBtn.addEventListener('click', showSnoozeBar);
 
+  clusterActions.appendChild(groupBtn);
   clusterActions.appendChild(newWindowBtn);
   clusterActions.appendChild(focusBtn);
   clusterActions.appendChild(closeAllBtn);
@@ -1067,6 +1177,7 @@ const renderEvalPanel = (result, chromeTabs, tabRecords, panel, newTabs = [], us
   if (toCloseCount > 0) {
     const closeAllBtn = el('button', 'btn btn-sm btn-close-tab');
     closeAllBtn.textContent = `Close all ${toCloseCount} suggested`;
+    tip(closeAllBtn, 'Close every tab Claude recommends closing across all tasks');
     closeAllBtn.addEventListener('click', async () => {
       const ids = allSuggestions.filter((s) => s.action === 'close').map((s) => Number(s.tabId));
       try { await chrome.tabs.remove(ids); } catch { /* partial ok */ }
@@ -1077,6 +1188,7 @@ const renderEvalPanel = (result, chromeTabs, tabRecords, panel, newTabs = [], us
 
   const dismissBtn = el('button', 'btn btn-sm btn-ghost');
   dismissBtn.textContent = 'Dismiss';
+  tip(dismissBtn, 'Hide this panel');
   dismissBtn.addEventListener('click', () => {
     panel.innerHTML = '';
     try { chrome.action.setBadgeText({ text: '' }); } catch { /* ignore */ }
@@ -1115,15 +1227,59 @@ const renderEvalPanel = (result, chromeTabs, tabRecords, panel, newTabs = [], us
 };
 
 /**
+ * Captures page extracts on demand for tabs that don't have one yet.
+ * Called just before evaluation so inactive/background tabs are included.
+ * Discarded tabs (Chrome has unloaded them) are silently skipped.
+ *
+ * @param {chrome.tabs.Tab[]} chromeTabs
+ * @param {Object.<string, import('./lib/tabTracker.js').TabRecord>} tabRecords
+ * @returns {Promise<Object.<string, import('./lib/tabTracker.js').TabRecord>>}
+ */
+const captureExtractsOnDemand = async (chromeTabs, tabRecords) => {
+  // Only attempt on fully loaded, non-discarded tabs with no stored extract
+  const missing = chromeTabs.filter((t) => {
+    const u = t.url ?? '';
+    if (!u || isSkippedUrl(u) || isSensitive(u)) return false;
+    if (t.discarded || t.status !== 'complete') return false;
+    return !tabRecords[String(t.id)]?.extract;
+  });
+  if (missing.length === 0) return tabRecords;
+
+  const updated = { ...tabRecords };
+  await Promise.allSettled(
+    missing.map((tab) =>
+      Promise.race([
+        (async () => {
+          try {
+            const results = await chrome.scripting.executeScript({
+              target: { tabId: tab.id },
+              func: () => document.body?.innerText?.slice(0, 500) ?? '',
+            });
+            const extract = results?.[0]?.result ?? '';
+            if (extract) {
+              const id = String(tab.id);
+              updated[id] = { ...updated[id], extract };
+            }
+          } catch { /* restricted tab — skip */ }
+        })(),
+        new Promise((resolve) => setTimeout(resolve, 3000)),
+      ])
+    )
+  );
+  return updated;
+};
+
+/**
  * Handles the "Summarise open tabs" button click.
  *
  * Efficiency stack applied in order:
  *  1. Hash check    — skip all API calls if no tab has opened/closed/navigated.
- *  2. Summary cache — Haiku is skipped for tabs whose URL hasn't changed.
- *  3. Two-phase     — Haiku (fast/cheap) for summaries, Sonnet for clustering only.
- *  4. Streaming     — Haiku response streams live, updating the progress indicator.
- *  5. Prompt cache  — both system prompts carry cache_control for repeat calls.
- *  6. Domain dedup  — only the primary tab per domain sends a full page extract.
+ *  2. On-demand extract capture — fills gaps for inactive/background tabs.
+ *  3. Summary cache — Haiku is skipped for tabs whose URL hasn't changed.
+ *  4. Two-phase     — Haiku (fast/cheap) for summaries, Sonnet for clustering only.
+ *  5. Streaming     — Haiku response streams live, updating the progress indicator.
+ *  6. Prompt cache  — both system prompts carry cache_control for repeat calls.
+ *  7. Domain dedup  — only the primary tab per domain sends a full page extract.
  *
  * @param {string} apiKey
  */
@@ -1149,12 +1305,16 @@ const handleEvaluate = async (apiKey) => {
       return;
     }
 
+    // ── On-demand extract capture for inactive / background tabs ──────────────
+    updateEvalLoadingText(panel, 'Reading inactive tabs…');
+    const enrichedRecords = await captureExtractsOnDemand(chromeTabs, tabRecords);
+
     // ── Two-phase evaluation (Haiku + Sonnet) with summary cache ─────────────
     // onProgress receives (msg, haikuUsageSoFar|null) — show token count mid-stream
     let liveHaikuUsage = null;
     const { result, summaryCache: updatedCache, usage } = await evaluateOpenTabs(
       chromeTabs,
-      tabRecords,
+      enrichedRecords,
       apiKey,
       summaryCache,
       {
@@ -1394,7 +1554,25 @@ const showIdleNudge = (count) => {
 const init = async () => {
   const apiKey = await getApiKey();
 
+  // ── Tooltip toggle ──────────────────────────────────────────────────────────
+  tooltipsEnabled = await getTooltipsEnabled();
+  const tooltipLabel = document.createElement('label');
+  tooltipLabel.className = 'tooltip-toggle';
+  tooltipLabel.title = 'Show or hide button tooltips';
+  const tooltipCheckbox = document.createElement('input');
+  tooltipCheckbox.type = 'checkbox';
+  tooltipCheckbox.checked = tooltipsEnabled;
+  tooltipCheckbox.addEventListener('change', async () => {
+    tooltipsEnabled = tooltipCheckbox.checked;
+    hideTooltip();
+    await setTooltipsEnabled(tooltipsEnabled);
+  });
+  tooltipLabel.appendChild(tooltipCheckbox);
+  tooltipLabel.appendChild(document.createTextNode(' Tooltips'));
+  $('header-settings').appendChild(tooltipLabel);
+
   // Wire evaluate button — always available once key is set
+  tip($('eval-btn'), 'Analyse all open tabs with Claude and group them into tasks');
   $('eval-btn').addEventListener('click', () => {
     if (apiKey) handleEvaluate(apiKey);
   });
