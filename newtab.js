@@ -30,10 +30,11 @@ import { truncate, timeAgo, generateId, letterAvatar, domainOf, isSkippedUrl, is
 
 const { TAB_PILL_MAX, TAB_PILL_TRUNCATE, SNOOZE_TONIGHT_HOUR, SNOOZE_TOMORROW_HOUR, SNOOZE_WEEKEND_HOUR, ALARM_NAMES } = CONFIG;
 
-const CLUSTER_COLORS = ['#7c6af7', '#43b88c', '#f5a623', '#e5534b', '#4ec9b0', '#c792ea', '#82aaff'];
+// Warm notebook marker palette — muted, considered, like coloured bookmarks
+const CLUSTER_COLORS = ['#6b88c7', '#6fa882', '#c4882c', '#c46450', '#7298a8', '#b07898', '#4e9e97'];
 
 // Maps our hex cluster colours to the nearest Chrome tab group colour token.
-const CHROME_GROUP_COLORS = ['purple', 'green', 'orange', 'red', 'cyan', 'pink', 'blue'];
+const CHROME_GROUP_COLORS = ['blue', 'green', 'orange', 'red', 'cyan', 'pink', 'teal'];
 
 // ─── Tab change detection ─────────────────────────────────────────────────────
 
