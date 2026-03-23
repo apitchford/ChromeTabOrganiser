@@ -13,6 +13,8 @@ import {
   appendToArchive,
   setLastSessionTabs,
   appendToSnoozeQueue,
+  getSnoozeQueue,
+  removeFromSnoozeQueue,
   getTabs,
   getEvalState,
   setEvalState,
@@ -268,6 +270,11 @@ const renderClusterCard = (cluster, sessionTabs, colorIndex, callbacks) => {
   snoozeLabel.textContent = 'Snooze:';
   const snoozeGroup = el('div', 'snooze-group');
 
+  const saveBtn = el('button', 'btn btn-ghost btn-sm btn-save-cluster');
+  saveBtn.textContent = '📌 Save';
+  tip(saveBtn, 'Close these tabs and save — reopen whenever you\'re ready');
+  saveBtn.addEventListener('click', () => callbacks.onSave(cluster, card));
+
   [
     { label: 'Tonight', fn: snoozeTonight },
     { label: 'Tomorrow', fn: snoozeTomorrow },
@@ -281,6 +288,7 @@ const renderClusterCard = (cluster, sessionTabs, colorIndex, callbacks) => {
 
   actions.appendChild(reopenBtn);
   actions.appendChild(archiveBtn);
+  actions.appendChild(saveBtn);
   actions.appendChild(snoozeLabel);
   actions.appendChild(snoozeGroup);
   card.appendChild(actions);
@@ -405,6 +413,25 @@ const renderClusters = (clusters, sessionTabs, apiKey) => {
       await setClusters(clusters);
       await fadeOutCard(card);
       loadAndRenderArchive();
+    },
+
+    onSave: async (cluster, card) => {
+      // Collect URLs from sessionTabs that belong to this cluster
+      const tabUrls = cluster.tabIds
+        .map((id) => sessionTabs.find((t) => t.id === id)?.url)
+        .filter(Boolean);
+      const id = generateId();
+      await appendToSnoozeQueue({
+        id,
+        label: cluster.label,
+        description: cluster.description ?? '',
+        tabUrls,
+        snoozeUntil: null,
+      });
+      cluster.status = 'saved';
+      await setClusters(clusters);
+      await fadeOutCard(card);
+      loadAndRenderSaved();
     },
 
     onSnooze: async (cluster, card, until) => {
@@ -764,12 +791,40 @@ const renderEvalEntry = (tab, suggestion, idleMs = 0, isDuplicate = false) => {
  * @param {HTMLElement} section
  * @returns {HTMLElement}
  */
+/** Closes the tabs in a section and fades it out after saving to queue. */
+const saveAndCloseSectionTabs = async (id, label, description, tabUrls, section) => {
+  try {
+    await chrome.tabs.remove(
+      Array.from(section.querySelectorAll('.eval-entry'))
+        .map((r) => Number(r.dataset.tabId))
+        .filter(Boolean)
+    );
+  } catch { /* partial ok */ }
+  section.classList.add('fading');
+  section.addEventListener('transitionend', () => section.remove(), { once: true });
+};
+
 const renderSnoozeBar = (tabUrls, label, description, section) => {
   const bar = el('div', 'eval-snooze-bar');
-  const hint = el('span', 'snooze-label');
-  hint.textContent = 'Reopen:';
-  bar.appendChild(hint);
 
+  // ── Save indefinitely ──────────────────────────────────────────────────────
+  const saveBtn = el('button', 'btn btn-sm btn-save');
+  saveBtn.textContent = '📌 Save for later';
+  tip(saveBtn, 'Close these tabs and save the task — reopen whenever you\'re ready');
+  saveBtn.addEventListener('click', async () => {
+    const id = generateId();
+    await appendToSnoozeQueue({ id, label, description, tabUrls, snoozeUntil: null });
+    await saveAndCloseSectionTabs(id, label, description, tabUrls, section);
+    loadAndRenderSaved();
+  });
+  bar.appendChild(saveBtn);
+
+  // ── Divider ────────────────────────────────────────────────────────────────
+  const divider = el('span', 'snooze-divider');
+  divider.textContent = 'or remind me:';
+  bar.appendChild(divider);
+
+  // ── Timed options ──────────────────────────────────────────────────────────
   const options = [
     { label: 'Tonight', fn: snoozeTonight, tooltip: 'Reopen this task tonight at 8 pm' },
     { label: 'Tomorrow', fn: snoozeTomorrow, tooltip: 'Reopen this task tomorrow morning' },
@@ -1509,6 +1564,103 @@ const renderArchiveSection = (archivedTabs, clusters) => {
   return section;
 };
 
+// ─── Saved tasks section ──────────────────────────────────────────────────────
+
+/**
+ * Renders the "Saved tasks" section from the snooze queue (snoozeUntil === null).
+ * @param {import('./lib/storage.js').SnoozeQueueEntry[]} items
+ * @returns {HTMLDetailsElement|null}
+ */
+const renderSavedSection = (items) => {
+  if (items.length === 0) return null;
+
+  const section = document.createElement('details');
+  section.className = 'archive-section saved-section';
+
+  const summary = document.createElement('summary');
+  summary.className = 'archive-section-summary';
+
+  const chevron = el('span', 'archive-section-chevron');
+  const titleEl = el('span', 'archive-section-title');
+  titleEl.textContent = '📌 Saved tasks';
+  const metaEl = el('span', 'archive-section-meta');
+  metaEl.textContent = `${items.length} task${items.length !== 1 ? 's' : ''}`;
+
+  summary.appendChild(chevron);
+  summary.appendChild(titleEl);
+  summary.appendChild(metaEl);
+  section.appendChild(summary);
+
+  const body = el('div', 'archive-section-body');
+
+  items.forEach((item) => {
+    const row = el('div', 'saved-task-row');
+
+    const info = el('div', 'saved-task-info');
+    const name = el('span', 'saved-task-name');
+    name.textContent = item.label || 'Saved task';
+    const count = el('span', 'saved-task-count');
+    count.textContent = `${item.tabUrls.length} tab${item.tabUrls.length !== 1 ? 's' : ''}`;
+    if (item.description) {
+      const desc = el('p', 'saved-task-desc');
+      desc.textContent = item.description;
+      info.appendChild(name);
+      info.appendChild(count);
+      info.appendChild(desc);
+    } else {
+      info.appendChild(name);
+      info.appendChild(count);
+    }
+
+    const acts = el('div', 'saved-task-actions');
+
+    const reopenBtn = el('button', 'btn btn-sm btn-primary');
+    reopenBtn.textContent = 'Reopen';
+    tip(reopenBtn, 'Open all saved tabs');
+    reopenBtn.addEventListener('click', async () => {
+      for (const url of item.tabUrls) {
+        try { await chrome.tabs.create({ url, active: false }); } catch { /* skip */ }
+      }
+      await removeFromSnoozeQueue(item.id);
+      loadAndRenderSaved();
+    });
+
+    const discardBtn = el('button', 'btn btn-sm btn-ghost');
+    discardBtn.textContent = 'Discard';
+    tip(discardBtn, 'Remove this saved task without reopening');
+    discardBtn.addEventListener('click', async () => {
+      await removeFromSnoozeQueue(item.id);
+      row.classList.add('fading');
+      row.addEventListener('transitionend', () => {
+        row.remove();
+        if (!body.querySelector('.saved-task-row')) section.remove();
+      }, { once: true });
+    });
+
+    acts.appendChild(reopenBtn);
+    acts.appendChild(discardBtn);
+    row.appendChild(info);
+    row.appendChild(acts);
+    body.appendChild(row);
+  });
+
+  section.appendChild(body);
+  return section;
+};
+
+/**
+ * Loads indefinitely-saved tasks and re-renders the saved container.
+ * Safe to call multiple times — always replaces the previous render.
+ */
+const loadAndRenderSaved = async () => {
+  const container = $('saved-container');
+  if (!container) return;
+  const queue = await getSnoozeQueue();
+  const saved = queue.filter((e) => e.snoozeUntil === null);
+  const section = renderSavedSection(saved);
+  container.replaceChildren(section ?? document.createTextNode(''));
+};
+
 /**
  * Loads the archive from storage and re-renders the archive container.
  * Safe to call multiple times — always replaces the previous render.
@@ -1584,6 +1736,7 @@ const init = async () => {
         $('content').innerHTML = '';
         await boot(key, null);
         loadAndRenderArchive();
+        loadAndRenderSaved();
       })
     );
     return;
@@ -1616,6 +1769,7 @@ const init = async () => {
 
   await boot(apiKey, tabRecords);
   loadAndRenderArchive();
+  loadAndRenderSaved();
 };
 
 const boot = async (apiKey, liveTabs = null) => {

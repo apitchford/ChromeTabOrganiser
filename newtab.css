@@ -1117,6 +1117,98 @@ summary::-webkit-details-marker {
   margin-top: var(--space-xs);
 }
 
+/* ─── Saved tasks section ────────────────────────────────────────────────── */
+
+.saved-section {
+  margin-top: var(--space-md);
+}
+
+.saved-task-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-md);
+  padding: var(--space-sm) var(--space-md);
+  background: var(--color-surface);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-md);
+  transition: opacity 0.25s ease;
+}
+
+.saved-task-row.fading {
+  opacity: 0;
+}
+
+.saved-task-info {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.saved-task-name {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--color-text);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.saved-task-count {
+  font-size: 11px;
+  color: var(--color-muted);
+}
+
+.saved-task-desc {
+  font-size: 11px;
+  color: var(--color-muted);
+  margin: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.saved-task-actions {
+  display: flex;
+  gap: var(--space-xs);
+  flex-shrink: 0;
+}
+
+/* ─── Save button variants ───────────────────────────────────────────────── */
+
+.btn-save {
+  background: rgba(124, 106, 247, 0.1);
+  color: var(--color-accent);
+  border: 1px solid rgba(124, 106, 247, 0.25);
+  font-weight: 500;
+}
+
+.btn-save:hover:not(:disabled) {
+  background: rgba(124, 106, 247, 0.2);
+  border-color: rgba(124, 106, 247, 0.45);
+}
+
+.btn-save-cluster {
+  background: rgba(124, 106, 247, 0.08);
+  color: var(--color-accent);
+  border: 1px solid rgba(124, 106, 247, 0.2);
+}
+
+.btn-save-cluster:hover:not(:disabled) {
+  background: rgba(124, 106, 247, 0.18);
+}
+
+/* ─── Snooze bar divider ─────────────────────────────────────────────────── */
+
+.snooze-divider {
+  font-size: 11px;
+  color: var(--color-muted);
+  margin: 0 4px;
+  align-self: center;
+  white-space: nowrap;
+}
+
 /* ─── Unanalysed tab entries ─────────────────────────────────────────────── */
 
 .eval-entry-unanalysed {
