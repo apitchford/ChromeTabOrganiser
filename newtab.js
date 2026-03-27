@@ -1200,7 +1200,7 @@ const renderEvalPanel = (result, chromeTabs, tabRecords, panel, newTabs = [], us
 
   const now = Date.now();
   const staleCount = clusters.filter((c) =>
-    c.tabs.every((s) => now - (tabRecords[s.tabId]?.lastActiveAt ?? now) >= CONFIG.STALE_TAB_THRESHOLD_MS)
+    c.tabs.some((s) => now - (tabRecords[s.tabId]?.lastActiveAt ?? now) >= CONFIG.STALE_TAB_THRESHOLD_MS)
   ).length;
 
   panel.innerHTML = '';
@@ -1309,7 +1309,20 @@ const captureExtractsOnDemand = async (chromeTabs, tabRecords) => {
           try {
             const results = await chrome.scripting.executeScript({
               target: { tabId: tab.id },
-              func: () => document.body?.innerText?.slice(0, 500) ?? '',
+              func: () => {
+                const metaDesc =
+                  document.querySelector('meta[name="description"]')?.content?.trim() ?? '';
+                const ogDesc =
+                  document.querySelector('meta[property="og:description"]')?.content?.trim() ?? '';
+                const headings = Array.from(document.querySelectorAll('h1, h2'))
+                  .slice(0, 5)
+                  .map((h) => h.textContent?.trim())
+                  .filter(Boolean)
+                  .join(' · ');
+                const structured = [metaDesc || ogDesc, headings].filter(Boolean).join(' | ');
+                if (structured.length > 50) return structured.slice(0, 500);
+                return document.body?.innerText?.slice(0, 500) ?? '';
+              },
             });
             const extract = results?.[0]?.result ?? '';
             if (extract) {
@@ -1784,13 +1797,13 @@ const boot = async (apiKey, liveTabs = null) => {
 
   // Show idle nudge if stale tasks are open
   const now = Date.now();
-  const staleDomains = new Set(
-    Object.values(tabs)
-      .filter((r) => r && !r.sensitive && (now - (r.lastActiveAt ?? now)) > CONFIG.STALE_TAB_THRESHOLD_MS)
-      .map((r) => r.domain)
-      .filter(Boolean)
-  );
-  if (staleDomains.size > 0) showIdleNudge(staleDomains.size);
+  const staleClusterCount = existingClusters.filter((c) =>
+    (c.tabIds ?? []).some((id) => {
+      const r = tabs[id];
+      return r && !r.sensitive && (now - (r.lastActiveAt ?? now)) >= CONFIG.STALE_TAB_THRESHOLD_MS;
+    })
+  ).length;
+  if (staleClusterCount > 0) showIdleNudge(staleClusterCount);
 
   if (existingClusters.length > 0) {
     renderClusters(existingClusters, sessionTabs, apiKey);

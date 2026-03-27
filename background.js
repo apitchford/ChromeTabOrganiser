@@ -56,6 +56,28 @@ const flushActiveTimer = async (tabs) => {
 };
 
 /**
+ * Extracts a concise, high-signal content snippet from the current page.
+ * Priority: meta description → Open Graph description → h1/h2 headings → innerText fallback.
+ * Runs inside the tab via executeScript — must be a self-contained function.
+ * @returns {string}
+ */
+const extractPageContent = () => {
+  const metaDesc =
+    document.querySelector('meta[name="description"]')?.content?.trim() ?? '';
+  const ogDesc =
+    document.querySelector('meta[property="og:description"]')?.content?.trim() ?? '';
+  const headings = Array.from(document.querySelectorAll('h1, h2'))
+    .slice(0, 5)
+    .map((h) => h.textContent?.trim())
+    .filter(Boolean)
+    .join(' · ');
+  const structured = [metaDesc || ogDesc, headings].filter(Boolean).join(' | ');
+  // Use structured metadata when it provides meaningful content; otherwise fall back to body text
+  if (structured.length > 50) return structured.slice(0, 500);
+  return document.body?.innerText?.slice(0, 500) ?? '';
+};
+
+/**
  * Injects extract script into a single tab.
  * @param {string} tabId
  * @param {Object.<string, import('./lib/tabTracker.js').TabRecord>} tabs
@@ -68,7 +90,7 @@ const captureExtract = async (tabId, tabs) => {
   try {
     const results = await chrome.scripting.executeScript({
       target: { tabId: Number(tabId) },
-      func: () => document.body?.innerText?.slice(0, 500) ?? '',
+      func: extractPageContent,
     });
     const extract = results?.[0]?.result ?? '';
     return { ...tabs, [tabId]: setExtract(record, extract) };
