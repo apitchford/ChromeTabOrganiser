@@ -5,6 +5,7 @@
   "description": "Silently tracks your tabs and helps you restore, archive, or snooze previous sessions using Claude AI.",
   "permissions": [
     "tabs",
+    "tabGroups",
     "storage",
     "alarms",
     "scripting",
